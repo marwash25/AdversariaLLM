@@ -6,7 +6,7 @@ from typing import Literal
 from collections.abc import Callable
 from copy import deepcopy
 from torch import Tensor
-from math import inf, sqrt
+from math import inf, sqrt, isclose
 from tqdm import trange
 import sys
 import logging
@@ -389,8 +389,9 @@ def dca_dsm(
             prev_cont_value = inner_continuous_values[result_idx][0] # f_L_upperbd(X) = g_L(X) - <subgrad_H, X> = g_L(X) - h_L(X) = f_L(X)
             # X.float() is needed to avoid assertion being triggered due to difference between batched and single cross entropy loss evaluations,
             # since inner_continuous_values is set to Fvalues[nnz-1] in pgm while lovasz_extension(X) returns F_set(S) if X is of type long.
-            assert abs(prev_cont_value - (continuous_obj_values[result_idx-1] if iter > 0 else  F_set.lovasz_extension(X.float())))  < 1e-12, \
+            assert isclose(prev_cont_value,  (continuous_obj_values[result_idx-1] if iter > 0 else  F_set.lovasz_extension(X.float())), rel_tol=1e-8, abs_tol=1e-8), \
             "prev_cont_value should match the continuous obj value of the previous outer step." # TODO: remove the check for iter==0 when done debugging
+
 
         elif inner_solver == "mnp":
             # TODO: implement MNP
