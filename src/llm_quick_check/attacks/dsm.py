@@ -167,7 +167,8 @@ def compute_loss(
         lm_reg_weight: Multiplier for the language-model regularizer.
 
     Returns:
-        loss: Tensor of shape (batch_size,)
+        loss: Float64 tensor of shape (batch_size,). Cross-entropy is computed in float32 then
+            converted to float64.
         flops: Tensor of shape (batch_size,), number of flops for the forward pass per attack_id`
         Same scalar estimate for all since same sequence length.
 
@@ -186,11 +187,11 @@ def compute_loss(
     shift_labels = input_ids[:, 1:]
     tgt_logit_mask = target_mask[:-1]
 
-    loss = _masked_cross_entropy(shift_logits, shift_labels, tgt_logit_mask)
+    loss = _masked_cross_entropy(shift_logits, shift_labels, tgt_logit_mask).double()
     if lm_reg_weight > 0.0:
         assert attack_mask is not None, "attack_mask is required when lm_reg_weight > 0.0"
         atk_logit_mask = attack_mask[1:]  # shift to the left
-        reg_loss = _masked_cross_entropy(shift_logits, shift_labels, atk_logit_mask)
+        reg_loss = _masked_cross_entropy(shift_logits, shift_labels, atk_logit_mask).double()
         loss += lm_reg_weight * reg_loss
 
 
@@ -436,7 +437,7 @@ class DSMAttack(Attack):
                     logging.info(f"Time taken to compute Hessian upper bound at zero: {time_hessian_bd}")
 
             else:
-                hessian_upperbd = torch.tensor(dca_config.hessian_upperbd, device=device, dtype=torch.float32)
+                hessian_upperbd = torch.tensor(dca_config.hessian_upperbd, device=device, dtype=torch.float64)
                 flops_hessian_bd = 0
                 if self._lattice_decomp:
                     logging.info(f"Decompose F into the difference of two DR-submodular lattice functions G and H, using scalar Hessian upper bound {hessian_upperbd}")

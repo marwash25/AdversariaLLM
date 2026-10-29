@@ -33,6 +33,8 @@ class SetFunction(ABC):
     Public eval_* methods are wrappers for the private _eval_* methods, with inputs and outputs validated. 
     Subclasses should implement _eval_batch and can override _eval_chain to provide a more efficient implementation.
 
+    All public and private evaluators must return float64 values.
+
     F is expected to be normalized, i.e., F(empty set) = 0, for use by the Lovasz utilities.
 
     Property flags (is_submodular, is_non_decreasing, is_non_increasing) record known properties; 
@@ -91,9 +93,10 @@ class SetFunction(ABC):
         for S in S_batch:
             assert_valid_set(S, n=self.n, b=self.b, device=self.device)
         if not S_batch:
-            return torch.empty(0, device=self.device), 0
+            return torch.empty(0, dtype=torch.float64, device=self.device), 0
 
         Fvalues, flops = self._eval_batch(S_batch)
+        assert Fvalues.dtype == torch.float64, "_eval_batch must return float64 values"
         assert Fvalues.shape == (len(S_batch),), "_eval_batch must return one scalar per set"
         assert Fvalues.device == self.device, "_eval_batch must return values on self.device"
         return Fvalues, flops
@@ -129,6 +132,7 @@ class SetFunction(ABC):
         assert_valid_set(order, n=self.n, b=self.b, device=self.device)
         m = order[0].numel()
         Fvalues, flops, auxiliary_data = self._eval_chain(order)
+        assert Fvalues.dtype == torch.float64, "_eval_chain must return float64 values"
         assert Fvalues.shape == (m,), "_eval_chain must return one scalar per chain step"
         assert Fvalues.device == self.device, "_eval_chain must return values on self.device"
         return Fvalues, flops, auxiliary_data
@@ -137,7 +141,7 @@ class SetFunction(ABC):
         """Evaluate validated chain of sets in one batch."""
         rows, cols = order
         if rows.numel() == 0:
-            return torch.empty(0, device=self.device), 0, None
+            return torch.empty(0, dtype=torch.float64, device=self.device), 0, None
         S_batch = [(rows[:t + 1], cols[:t + 1]) for t in range(rows.numel())]
         Fvalues, flops = self._eval_batch(S_batch)
         return Fvalues, flops, None
@@ -282,6 +286,7 @@ class SetFunction(ABC):
         """
         if self._singleton_vals is None:
             self._singleton_vals, flops = self._eval_singletons()
+            assert self._singleton_vals.dtype == torch.float64, "_eval_singletons must return float64 values"
             return self._singleton_vals, flops
         return self._singleton_vals, 0
 
@@ -300,6 +305,7 @@ class SetFunction(ABC):
         """
         if self._singleton_rmv_vals is None:
             self._singleton_rmv_vals, flops = self._eval_singletons_removal_marginals()
+            assert self._singleton_rmv_vals.dtype == torch.float64, "_eval_singletons_removal_marginals must return float64 values"
             return self._singleton_rmv_vals, flops
         return self._singleton_rmv_vals, 0
 

@@ -199,7 +199,7 @@ class SetFnReduction(SetFunction):
     """Reduction from a lattice function F: V^n -> R where V = {0, 1,..., k - 1},
     to a set function F_set: 2^U -> R, U:= [n] x [b], using a SetToLatticeMap for M.
 
-    F is expected to be normalized,, i.e., F(0) = 0.
+    F is expected to be normalized, i.e., F(0) = 0, and its evaluators must return float64 values.
     """
 
     def __init__(
@@ -231,7 +231,7 @@ class SetFnReduction(SetFunction):
         # and compute each x^i separately (O(n * b) vs O((n * b)^2))
         if order[0].numel() == 0:
             x_chain = torch.empty((0, self.n), dtype=torch.long, device=self.device)
-            return torch.empty(0, device=self.device), 0, x_chain
+            return torch.empty(0, dtype=torch.float64, device=self.device), 0, x_chain
         return self.lattice_fn._eval_chain(order, self.map.weights)
 
     # TODO: deduplicate repeated map weights in _eval_singletons and
@@ -327,7 +327,7 @@ class SetFnReduction(SetFunction):
         t_start = time.time()
         nb = self.n * self.b
         if nb < 2: # possible if n = 1 and k = 2 (so b = 1), no distinct pairs u1, u2 in this case, so Q = 0
-            return torch.zeros((self.n, self.n), device=self.device, dtype=torch.float32), 0, 0.0
+            return torch.zeros((self.n, self.n), device=self.device, dtype=torch.float64), 0, 0.0
         singleton_vals, flops_singletons = self.get_singleton_vals()
         pair_vals, rows, cols, flops_pairs = self.eval_all_pairs()
         i1, i2 = rows[0], rows[1]

@@ -18,7 +18,7 @@ class ModularSetFn(SetFunction):
             is_non_decreasing=bool((W >= 0).all()),
             is_non_increasing=bool((W <= 0).all()),
         )
-        self.W = W
+        self.W = W.double()
 
     def lovasz_L_bound(self) -> tuple[float, int]:
         """Return the cached exact Lipschitz constant of f_L = ||W||_2 (l2 vector norm)."""
@@ -48,7 +48,7 @@ class SquaredCardinalitySetFn(SetFunction):
             n, b, alpha.device, is_submodular=bool(alpha <= 0),
             is_non_decreasing=bool(alpha >= 0), is_non_increasing=bool(alpha <= 0),
         )
-        self.alpha = alpha
+        self.alpha = alpha.double()
 
     def lovasz_L_bound(self) -> tuple[float, int]:
         """Return the cached exact bound |alpha| sqrt(m(4m^2 - 1)/12), where m = n*b.

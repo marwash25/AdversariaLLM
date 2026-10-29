@@ -94,7 +94,7 @@ def test_lovasz_bound_properties(values, properties, expected, calls, flops):
 def test_lovasz_bound_constructor_global_bound_and_cache(max_abs_value, expected):
     class SaturatingFunction(SetFunction):
         def _eval_batch(self, S_batch):
-            return torch.tensor([float(rows.numel() > 0) for rows, _ in S_batch]), 7 * len(S_batch)
+            return torch.tensor([float(rows.numel() > 0) for rows, _ in S_batch], dtype=torch.float64), 7 * len(S_batch)
 
     # Declare only submodularity to exercise the general endpoint/global bounds.
     fn = SaturatingFunction(
@@ -420,7 +420,7 @@ def test_linear_combination_max_abs_value(component_bounds, alphas, explicit, ex
 def test_linear_combination_lovasz_bound_uses_component_sum_and_counts_flops():
     class SaturatingFunction(SetFunction):
         def _eval_batch(self, S_batch):
-            return torch.tensor([float(rows.numel() > 0) for rows, _ in S_batch]), 7 * len(S_batch)
+            return torch.tensor([float(rows.numel() > 0) for rows, _ in S_batch], dtype=torch.float64), 7 * len(S_batch)
 
     rank = SaturatingFunction(1, 16, torch.device("cpu"), is_submodular=True, is_non_decreasing=True)
     modular = ModularSetFn(torch.ones(1, 16))
@@ -450,7 +450,6 @@ def test_linear_combination_lovasz_bound_keeps_smaller_parent_and_skips_zero_wei
 def test_linear_combination_batch_and_single_evaluation():
     first = TableSetFunction()
     second = TableSetFunction()
-    first.table = first.table.float()
     second.table = second.table.square()
     fn = LinearCombinationSetFn([first, second], [2.0, -0.5])
     empty = torch.empty(0, dtype=torch.long)

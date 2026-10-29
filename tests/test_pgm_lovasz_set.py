@@ -105,7 +105,7 @@ def test_general_pgm_projection_gap_and_filtered_history(reject_all, is_submodul
 @pytest.mark.parametrize("gap_tol", [None, 1e-6])
 def test_reduction_set_histories_align_with_stacked_lattice_points(L, gap_tol):
     reduction_map = EneReductionMap(k=4, n=2, device=torch.device("cpu"))
-    fn = SetFnReduction(lambda x: (x[:, 0].float() - x[:, 1].float().square(), 7 * len(x)), reduction_map)
+    fn = SetFnReduction(lambda x: (x[:, 0].double() - x[:, 1].double().square(), 7 * len(x)), reduction_map)
     X = torch.full((fn.n, fn.b), 0.5)
     settings = dict(
         num_steps=3, L=L, gap_tol=gap_tol, tie_break="random",
@@ -132,7 +132,7 @@ def test_iteration_zero_preserves_actual_set_and_copies_cached_point():
 
     def lattice_value(x):
         calls.append(x)
-        return -2. * x[:, 0], 7 * len(x)
+        return -2. * x[:, 0].double(), 7 * len(x)
 
     fn = LinearCombinationSetFn(
         [SetFnReduction(lattice_value, reduction_map), ModularSetFn(torch.tensor([[1., 3.]]))],
@@ -154,7 +154,7 @@ def test_iteration_zero_preserves_actual_set_and_copies_cached_point():
 
 def test_reduction_accepts_initialization_converted_by_caller():
     reduction_map = EneReductionMap(k=3, n=2, device=torch.device("cpu"))
-    fn = SetFnReduction(lambda x: (-x.float().sum(dim=1), 7 * len(x)), reduction_map)
+    fn = SetFnReduction(lambda x: (-x.double().sum(dim=1), 7 * len(x)), reduction_map)
     X = reduction_map.ints2binary(torch.tensor([[1, 2]]))[0].long()
     with patch.object(reduction_map, "ints2binary", side_effect=AssertionError("unexpected inverse mapping")):
         result = pgm_lovasz_set(fn, X, num_steps=0, L=1.)
@@ -175,7 +175,7 @@ def test_pgm_preserves_mixed_set_values_and_cached_points(prefixes):
 
     def lattice_value(x):
         calls.append(x)
-        return -2. * x[:, 0], 7 * len(x)
+        return -2. * x[:, 0].double(), 7 * len(x)
 
     fn = LinearCombinationSetFn(
         [SetFnReduction(lattice_value, reduction_map), ModularSetFn(weights)], [1., 1.],
@@ -202,7 +202,7 @@ def test_pgm_preserves_mixed_set_values_and_cached_points(prefixes):
 
 def test_reduction_accepts_one_element_continuous_warm_start():
     reduction_map = EneReductionMap(k=2, n=1, device=torch.device("cpu"))
-    fn = SetFnReduction(lambda x: (-x[:, 0].float(), 0), reduction_map)
+    fn = SetFnReduction(lambda x: (-x[:, 0].double(), 0), reduction_map)
     X = torch.tensor([[0.25]], dtype=torch.float64)
     with patch.object(reduction_map, "ints2binary", side_effect=AssertionError("unexpected inverse mapping")):
         result = pgm_lovasz_set(fn, X, num_steps=0, L=1.)
@@ -215,9 +215,9 @@ def test_reduction_accepts_one_element_continuous_warm_start():
 @pytest.mark.parametrize("L", ["L_bound", "normalize", "polyak"])
 def test_dca_uses_auxiliary_points_for_filtered_lattice_history(batched, reject_all, L):
     reduction_map = EneReductionMap(k=3, n=1, device=torch.device("cpu"))
-    G = SetFnReduction(lambda x: (-3. * x[:, 0].square(), 0), reduction_map)
-    H = SetFnReduction(lambda x: (-x[:, 0].float().square(), 0), reduction_map)
-    F = SetFnReduction(lambda x: (-2. * x[:, 0].square(), 0), reduction_map)
+    G = SetFnReduction(lambda x: (-3. * x[:, 0].double().square(), 0), reduction_map)
+    H = SetFnReduction(lambda x: (-x[:, 0].double().square(), 0), reduction_map)
+    F = SetFnReduction(lambda x: (-2. * x[:, 0].double().square(), 0), reduction_map)
     result = dca_dsm(
         F, G, H, torch.tensor([[1]]) if batched else torch.tensor([1]),
         num_outer_steps=2, num_inner_steps=2, inner_solver="pgm", L=L,

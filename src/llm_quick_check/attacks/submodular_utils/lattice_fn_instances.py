@@ -26,7 +26,7 @@ class QuadraticLatticeFn(SequentialLatticeFunction):
         else:
             raise ValueError("Q must be a square matrix or a scalar tensor (constant c) with n set")
         super().__init__(k, n)
-        self.Q = Q
+        self.Q = Q.double()
 
     def _eval_batch(self, x: Tensor) -> tuple[Tensor, int]:
         assert x.device == self.Q.device, "x and Q must be on the same device"
@@ -89,7 +89,7 @@ class EmbeddingQuadraticLatticeFn(QuadraticLatticeFn):
             assert n is not None and n > 0, "n is required when Q is a scalar (constant matrix c * 11^T)"
             Q = Q * torch.ones((n, n), dtype=Q.dtype, device=Q.device)
         super().__init__(Q, k, n)
-        self.embedding_projections = embedding_projections
+        self.embedding_projections = embedding_projections.double()
         zero_x = torch.zeros(1, self.n, dtype=torch.long, device=self.Q.device)
         self.p_0 = self._projections(zero_x) if normalize else zero_x
         # if normalize:
@@ -122,7 +122,7 @@ class ModularLatticeFn(SequentialLatticeFunction): # TODO: not used anywhere yet
 
     def __init__(self, w: Tensor, k: int):
         super().__init__(k, w.shape[0])
-        self.w = w
+        self.w = w.double()
 
     def _eval_batch(self, x: Tensor) -> tuple[Tensor, int]:
         assert x.device == self.w.device, "x and w must be on the same device"

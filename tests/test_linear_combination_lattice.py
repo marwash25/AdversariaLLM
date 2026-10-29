@@ -7,7 +7,7 @@ from llm_quick_check.attacks.submodular_utils import LatticeFunction, LinearComb
 
 
 class PolynomialLatticeFunction(LatticeFunction):
-    def __init__(self, power=1, dtype=torch.float32, k=4, n=2):
+    def __init__(self, power=1, dtype=torch.float64, k=4, n=2):
         super().__init__(k, n)
         self.power = power
         self.dtype = dtype
@@ -46,7 +46,7 @@ def combination():
     return LinearCombinationLatticeFn([first, second], [2.0, -0.5])
 
 
-def test_batch_and_single_evaluation_promote_dtype_and_sum_flops(combination):
+def test_batch_and_single_evaluation_preserve_float64_and_sum_flops(combination):
     x = torch.tensor([[0, 0], [1, 2], [3, 1]])
     values, flops = combination(x)
     torch.testing.assert_close(values, torch.tensor([0., 3.5, 3.], dtype=torch.float64))

@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from typing import Generic, TypeVar
 
-from torch import Tensor
+from torch import Tensor, float64
 
 
 Fn = TypeVar("Fn")
@@ -27,11 +27,13 @@ class LinearCombinationMixin(Generic[Fn]):
     def _eval_linear_comb(
         self, eval_fn: Callable[[Fn], tuple[Tensor, int]]
     ) -> tuple[Tensor, int]:
-        """Sum alpha_i * F_i via eval_fn(F_i), which must return (values, flops)."""
+        """Sum alpha_i * F_i via eval_fn(F_i), which must return (float64 values, flops)."""
         total_flops = 0
         Fvalues = 0
         for alpha, F in zip(self.alphas, self.functions):
             vals, flops = eval_fn(F)
+            # Components may be evaluated through private methods, bypassing public checks.
+            assert vals.dtype == float64, "Linear combination components must return float64 values"
             total_flops += flops
             Fvalues = Fvalues + alpha * vals
         return Fvalues, total_flops
