@@ -402,7 +402,7 @@ class DSMAttack(Attack):
                 # Evaluate singletons values here, so the Hessian upper bound computation reuses cached values,
                 # to avoid double counting time and flops for this evaluation when using a cached Hessian upper bound
                 _, flops_F_singletons = F_set.get_singleton_vals()
-                logging.info("DR-submodular decomposition using Hessian upper bound at zero")
+                logging.info("Decompose F into the difference of two DR-submodular lattice functions G and H, using Hessian upper bound at zero")
                 # F_set depends on the following params in addition to model/tokenizer and conversation
                 fingerprint = make_fingerprint(
                     # I'm assuming that attack_mask, target_mask and non-attack tokens will not change for a given conversation,
@@ -438,7 +438,12 @@ class DSMAttack(Attack):
             else:
                 hessian_upperbd = torch.tensor(dca_config.hessian_upperbd, device=device, dtype=torch.float32)
                 flops_hessian_bd = 0
-                logging.info(f"DR-submodular decomposition using scalar Hessian upper bound {hessian_upperbd}")
+                if self._lattice_decomp:
+                    logging.info(f"Decompose F into the difference of two DR-submodular lattice functions G and H, using scalar Hessian upper bound {hessian_upperbd}")
+                else:
+                    alpha = -hessian_upperbd # TODO: assume hessian_upperbd is a float upper bound on -alpha_set for now
+                    logging.info(f"Decompose F_set into the difference of two submodular functions, using lower bound on alpha_set {hessian_upperbd}")
+
 
 
             # TODO: run DCA for more num_outer_steps if not converged and actual number of inner steps ran in total < num_steps
@@ -454,8 +459,7 @@ class DSMAttack(Attack):
                 G_set = SetFnReduction(G, F_set.map)
                 H_set = SetFnReduction(H, F_set.map)
             else:
-                # decompose F_set into the difference two submodular functions G_set and H_set
-                alpha = -hessian_upperbd # TODO: assume hessian_upperbd is a float upper bound on -alpha_set for now
+                # decompose F_set into the difference of two submodular functions G_set and H_set
                 G_set, H_set = setfn_submodular_decomp(F_set, alpha)
 
             setup_time = time.time() - t_start + time_cached_hessian_bd
