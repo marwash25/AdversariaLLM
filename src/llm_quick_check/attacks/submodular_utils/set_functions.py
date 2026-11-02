@@ -26,7 +26,9 @@ def assert_valid_set(S: tuple[Tensor, Tensor], *, n: int, b: int, device: torch.
     assert ((cols >= 0) & (cols < b)).all(), "cols must have values in {0, ..., b - 1}"
     assert (rows * b + cols).unique().numel() == rows.numel(), "(row, col) pairs must be unique"
 
-
+# TODO: add a SequentialSetFunction subclass if we add submodular maximization algorithms which repeatedly 
+# query add/remove. Submodular minimization algorithms only need chain and singletons evaluations
+# for which current SetFunction instances have simple vectorized implementations.
 class SetFunction(ABC):
     """Base class for set function F: 2^U -> R, U:= [n] x [b], with input sets represented by paired row and column indices.
 

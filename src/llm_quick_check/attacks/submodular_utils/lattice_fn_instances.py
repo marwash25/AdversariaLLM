@@ -7,7 +7,13 @@ from torch import Tensor
 import logging
 from .lattice_functions import LatticeFunction, SequentialLatticeFunction, LinearCombinationLatticeFn, make_zero_lattice_fn
 
+# TODO: add vectorized chain, singletons and neighbors evaluations (as done in setfn_instances.py for chains and singletons evaluations),
+# These can be more efficient than current sequential implementations of SequentialLatticeFunction.
+# Keep SequentialLatticeFunction class if we add submodular maximization algorithms, otherwise remove it.
 
+# TODO: add a separate SquaredSumLatticeFn class to handle the constant matrix case
+# as done for SquaredCardinalitySetFn, since it's anyway handled separately in every 
+# method of this class.
 class QuadraticLatticeFn(SequentialLatticeFunction):
     """Quadratic lattice function F(x) = 0.5 * x^T Q x with symmetric Q.
 
@@ -45,6 +51,10 @@ class QuadraticLatticeFn(SequentialLatticeFunction):
             self._sum_x = sum_x if sum_x is not None else self.current_x.sum()
 
 
+    # TODO: Cache Q @ current_x for matrix Q if many add/remove queries precede each
+    # accepted move (e.g. neighbor search); update the cache by weight * Q[:, i]
+    # when a move is accepted. This is not currently needed, since add of this function
+    # is currently only used chain evaluations.
     def add(self, i: int, weight: Tensor) -> tuple[Tensor, Tensor, int]:
         assert weight.device == self.Q.device == self.current_x.device, "weight, current_x and Q must be on the same device"
         new_x = self.current_x.clone()
