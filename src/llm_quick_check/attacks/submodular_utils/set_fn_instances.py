@@ -40,6 +40,75 @@ class ModularSetFn(SetFunction):
     def _eval_singletons_removal_marginals(self) -> tuple[Tensor, int]:
         return self.W, 0
 
+
+class QuadraticSetFn(SetFunction):
+    """Quadratic set function F(S) = 0.5 * 1_S^T Q 1_S, with symmetric Q.
+
+    Q has shape (n*b, n*b), with (i, j) represented by flat index i*b + j.
+    """
+
+    def __init__(self, Q: Tensor, n: int, b: int):
+        assert Q.shape == (n * b, n * b), "Q must have shape (n*b, n*b)"
+        assert torch.equal(Q, Q.T), "Q must be symmetric"
+        self.Q = Q.double()
+        # compute min and max marginals to deduce monotonicity of F
+        off_diag = self.Q.clone()
+        off_diag.fill_diagonal_(0)
+        self._half_diag = 0.5 * self.Q.diagonal()
+        self._negative_row_sums = off_diag.clamp(max=0).sum(dim=1)
+        self._positive_row_sums = off_diag.clamp(min=0).sum(dim=1)
+        # F(S + u) - F(S) = Q[u, u]/2 + sum_{v in S} Q[u, v].
+        min_marginals = self._half_diag + self._negative_row_sums
+        max_marginals = self._half_diag + self._positive_row_sums
+        super().__init__(
+            n, b, Q.device, is_submodular=bool((off_diag <= 0).all()),
+            is_non_decreasing=bool((min_marginals >= 0).all()),
+            is_non_increasing=bool((max_marginals <= 0).all()),
+        )
+
+    def lovasz_L_bound(self) -> tuple[float, int]:
+        """Use the default bound for submodular functions, for non-submodular functions 
+        use following valid bound: 
+
+        L <=  sqrt{sum_u max{|min_S F(u | S)|, |max_S F(u | S)|}^2}.
+
+        For monotone non-submodular functions, take the minimum with |F(U)|.
+        """
+        if self.is_submodular:
+            return super().lovasz_L_bound()
+
+        flops = 0
+        if self._lovasz_L_bound is None:
+            min_marginals = self._half_diag + self._negative_row_sums
+            max_marginals = self._half_diag + self._positive_row_sums
+            marginal_bounds = torch.maximum(min_marginals.abs(), max_marginals.abs())
+            L = torch.linalg.vector_norm(marginal_bounds).item()
+            if self.is_non_decreasing or self.is_non_increasing:
+                default_L, flops = super().lovasz_L_bound() # this is simply computing |F(U)|
+                L = min(L, default_L)
+            self._lovasz_L_bound = L
+        return self._lovasz_L_bound, flops
+
+    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
+        flat_indices = [rows * self.b + cols for rows, cols in S_batch]
+        return torch.stack([0.5 * self.Q[idx[:, None], idx[None, :]].sum() for idx in flat_indices]), 0
+
+    def _eval_chain(self, order: tuple[Tensor, Tensor]) -> tuple[Tensor, int, None]:
+        flat_order = order[0] * self.b + order[1]
+        Q_order = self.Q[flat_order[:, None], flat_order[None, :]]
+        # Compute marginals: F(S^{i+1}) - F(S^i) = Q[u_i, u_i]/2 + sum_{j<i} Q[u_i, u_j].
+        marginals = self._half_diag[flat_order] + Q_order.tril(diagonal=-1).sum(dim=1)
+        return marginals.cumsum(0), 0, None
+
+    def _eval_singletons(self) -> tuple[Tensor, int]:
+        return self._half_diag.reshape(self.n, self.b), 0
+
+    def _eval_singletons_removal_marginals(self) -> tuple[Tensor, int]:
+        # F(U) - F(U \ {u}) = 0.5 Q[u, u] + sum_{v != u} Q[u, v].
+        marginals = (self._negative_row_sums + self._positive_row_sums) + self._half_diag
+        return marginals.reshape(self.n, self.b), 0
+
+
 class SquaredCardinalitySetFn(SetFunction):
     """Squared cardinality function F(S) = 0.5 * alpha * |S|^2."""
 
