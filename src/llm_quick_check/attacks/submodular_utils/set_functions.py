@@ -45,7 +45,6 @@ class SetFunction(ABC):
     Normally keep them fixed. If modified, clear _lovasz_L_bound.
     For monotone functions, lovasz_L_bound sets max_abs_value to |F(U)| if not provided.
     """
-    # TODO: not sure we actually need these methods in this class
 
     def __init__(
         self, n: int, b: int, device: torch.device, *,
