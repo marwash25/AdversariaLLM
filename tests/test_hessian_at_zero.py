@@ -55,7 +55,7 @@ def test_hessian_matches_polynomial_interactions(normalized, maximize_over_weigh
     saved = torch.load(save_file, weights_only=True)
     torch.testing.assert_close(saved["hessian_upperbd"], expected)
     assert saved["maximize_over_weights"] == maximize_over_weights
-    assert saved["normalized"] == normalized
+    assert saved["normalize"] == normalized
 
     cached, cached_flops, _ = fn.hessian_upperbd_at_zero(
         normalize=normalized, maximize_over_weights=maximize_over_weights,

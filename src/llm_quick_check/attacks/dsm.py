@@ -247,11 +247,13 @@ class DSMAttack(Attack):
         # DCA reduces to its submodular minimization inner solver (H = 0) if hessian_upperbd is a non-positive value.
         # No need to find w in this case.
         positive_hessian_upperbd = (hessian_upperbd_cfg == "hessian_upperbd_at_zero" or hessian_upperbd_cfg > 0)
-        if self.config.optimizer == "dca" and self._lattice_decomp and positive_hessian_upperbd:
+        if self.config.optimizer == "dca" and positive_hessian_upperbd:
             model_name_safe = model.name_or_path.replace("/", "-")
+            self.dca_hessian_cache_dir = Path(self.config.dca_config.dsm_cache_dir) / model_name_safe / dataset.config.name
+            
+        if self.config.optimizer == "dca" and positive_hessian_upperbd and self._lattice_decomp: 
             dca_config = self.config.dca_config
             dual_cone_config = dca_config.dual_cone_config
-            self.dca_hessian_cache_dir = Path(dca_config.dsm_cache_dir) / model_name_safe / dataset.config.name
             # w depends on the following params in addition to model embeddings
             find_w_kwargs = {
                 "valid_token_ids": self.valid_token_ids,
@@ -399,11 +401,14 @@ class DSMAttack(Attack):
             flops_F_singletons = 0
             time_cached_hessian_bd = 0
             if dca_config.hessian_upperbd == "hessian_upperbd_at_zero":
-                assert self._lattice_decomp, "hessian_upperbd_at_zero is not supported for set decomposition."
+                logging.info("Compute decomposition using Hessian upper bound at zero")
+                hessian_kwargs = {
+                    "normalize": self._lattice_decomp,
+                    "maximize_over_weights": self._lattice_decomp,
+                }
                 # Evaluate singletons values here, so the Hessian upper bound computation reuses cached values,
                 # to avoid double counting time and flops for this evaluation when using a cached Hessian upper bound
                 _, flops_F_singletons = F_set.get_singleton_vals()
-                logging.info("Decompose F into the difference of two DR-submodular lattice functions G and H, using Hessian upper bound at zero")
                 # F_set depends on the following params in addition to model/tokenizer and conversation
                 fingerprint = make_fingerprint(
                     # I'm assuming that attack_mask, target_mask and non-attack tokens will not change for a given conversation,
@@ -414,6 +419,7 @@ class DSMAttack(Attack):
                         "n_optim_tokens": n_optim_tokens,
                         "valid_token_ids": self.valid_token_ids,
                         "embeddings_perm": self._embeddings_perm,
+                        **hessian_kwargs,
                     }
                 )
                 fp_hash = fingerprint_hash8(fingerprint)
@@ -433,25 +439,21 @@ class DSMAttack(Attack):
                     hessian_upperbd, flops_hessian_bd, time_hessian_bd = F_set.hessian_upperbd_at_zero(
                         save_file=save_path,
                         fingerprint=fingerprint,
+                        **hessian_kwargs,
                     )
                     logging.info(f"Time taken to compute Hessian upper bound at zero: {time_hessian_bd}")
 
             else:
                 hessian_upperbd = torch.tensor(dca_config.hessian_upperbd, device=device, dtype=torch.float64)
+                logging.info(f"Compute decomposition using scalar Hessian upper bound {hessian_upperbd}")
                 flops_hessian_bd = 0
-                if self._lattice_decomp:
-                    logging.info(f"Decompose F into the difference of two DR-submodular lattice functions G and H, using scalar Hessian upper bound {hessian_upperbd}")
-                else:
-                    alpha = -hessian_upperbd # TODO: assume hessian_upperbd is a float upper bound on -alpha_set for now
-                    logging.info(f"Decompose F_set into the difference of two submodular functions, using lower bound on alpha_set {hessian_upperbd}")
-
-
 
             # TODO: run DCA for more num_outer_steps if not converged and actual number of inner steps ran in total < num_steps
             num_outer_steps = self.config.num_steps // dca_config.num_inner_steps
             assert num_outer_steps >=1, "num_outer_steps = num_steps // num_inner_steps must be at least 1."
             if self._lattice_decomp:
                 # decompose F into the difference of two DR-submodular lattice functions G and H, then reduce to set functions
+                logging.info(f"Decompose F into the difference of two DR-submodular lattice functions G and H")
                 G, H = latticefn_dr_submodular_decomp(
                     F_set.lattice_fn,
                     hessian_upperbd,
@@ -461,7 +463,9 @@ class DSMAttack(Attack):
                 H_set = SetFnReduction(H, F_set.map)
             else:
                 # decompose F_set into the difference of two submodular functions G_set and H_set
-                G_set, H_set = setfn_submodular_decomp(F_set, alpha)
+                logging.info(f"Decompose F_set into the difference of two submodular functions G_set and H_set")
+                alphas = -hessian_upperbd
+                G_set, H_set = setfn_submodular_decomp(F_set, alphas)
 
             setup_time = time.time() - t_start + time_cached_hessian_bd
             setup_flops = loss_0_flops + flops_F_singletons + flops_hessian_bd
