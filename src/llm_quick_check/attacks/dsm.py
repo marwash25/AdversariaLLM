@@ -401,7 +401,7 @@ class DSMAttack(Attack):
             flops_F_singletons = 0
             time_cached_hessian_bd = 0
             if dca_config.hessian_upperbd == "hessian_upperbd_at_zero":
-                logging.info("Compute decomposition using Hessian upper bound at zero")
+                logging.info("Decomposition uses Hessian upper bound at zero")
                 hessian_kwargs = {
                     "normalize": self._lattice_decomp,
                     "maximize_over_weights": self._lattice_decomp,
@@ -445,7 +445,7 @@ class DSMAttack(Attack):
 
             else:
                 hessian_upperbd = torch.tensor(dca_config.hessian_upperbd, device=device, dtype=torch.float64)
-                logging.info(f"Compute decomposition using scalar Hessian upper bound {hessian_upperbd}")
+                logging.info(f"Decomposition uses scalar Hessian upper bound {hessian_upperbd}")
                 flops_hessian_bd = 0
 
             # TODO: run DCA for more num_outer_steps if not converged and actual number of inner steps ran in total < num_steps
