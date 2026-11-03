@@ -300,9 +300,16 @@ class SetFnReduction(SetFunction):
 
         return F_best_neighbor, best_neighbor, F_best_neighbor_filtered, best_neighbor_filtered, flops
 
-    def hessian_upperbd_at_zero(self, normalized: bool = True, save_file: str | Path | None = None, fingerprint: Mapping[str, Any] | None = None) -> tuple[Tensor, int, float]:
+    def hessian_upperbd_at_zero(
+        self, save_file: str | Path | None = None,
+        fingerprint: Mapping[str, Any] | None = None, *, normalize: bool = True,
+        maximize_over_weights: bool = True,
+    ) -> tuple[Tensor, int, float]:
         """Compute an approximate upper bound on the "Hessian" of F at 0:
 
+        # TODO: replace "hessian" by "alpha" and move the below explanation to notes; 
+        # keep only what the function actually does
+         
         We want to compute:
         max_{x, a_1, a_2} ((F(x + a_1 e_i1 + a_2 e_i2) - F(x + a_2 e_i2)) - (F(x + a_1 e_i1) - F(x))) / (a_1 a_2)
         for all i1, i2 in [n], a_1, a_2 > 0 s.t x + a_1 e_i1 + a_2 e_i2 in V^n. This can be viewed as a discrete Hessian 
@@ -310,17 +317,26 @@ class SetFnReduction(SetFunction):
         It's enough to consider a_1 = a_2 = 1 (max is reached there), but since we're only computing
         the bound at x=0, that's not enough. Bound at x=0 costs O(n^2 k^2) evaluations of F.
 
-        We instead consider the maximum over only weights of the map a_j1 = weights[j1], a_j2 = weights[j2], i.e.,
+        We instead consider the maximum over only weights of the map a_j1 = weights[j1], a_j2 = weights[j2] such that
+        u1 = (i1, j1), u2 = (i2, j2) are distinct, i.e.,
         Q_{i1, i2} = max_{j1, j2 in [b]} ((F(a_j1 e_i1 + a_j2 e_i2) - F(a_j2 e_i2)) - (F(a_j1 e_i1) - F(0))) / (a_j1 a_j2)
-                   = max_{j1, j2 in [b]} (F_set({u1, u2}) - F_set(u1) - F_set(u2)) / (a_j1 a_j2) where u1 = (i1, j1), u2 = (i2, j2),
-        since F is normalized. This costs O(n^2 b^2) evaluations of F_set / F.
+                   = max_{j1, j2 in [b]} (F_set({u1, u2}) - F_set(u1) - F_set(u2)) / (a_j1 a_j2)  
+        F(0) = 0 since F is normalized. This costs O(n^2 b^2) evaluations of F_set / F.
 
-        If normalized is False, don't normalize by a_j1 a_j2.
+        # TODO: move the computation of the non-normalized cross values to an "alphas_at_zero" method in SetFunction 
+        # and keep normalization and maximization over weights here 
+        
+        If maximize_over_weights is False, do not maximize over j1, j2, i.e.:
+        Q[u_1, u_2] = (F_set({u1, u2}) - F_set(u1) - F_set(u2)) / (a_j1 a_j2) where u1 = (i1, j1), u2 = (i2, j2),
+
+        The matrix has shape (n*b, n*b), with flattened indices u = i*b + j and zero diagonal (self-pairs are excluded).
+        If normalize is False, don't normalize by a_j1 a_j2, in either mode.
         Reuse cached singleton values or evaluate and cache them via get_singleton_vals.
         Cached singleton values contribute zero flops.
 
         Returns:
-            hessian_upperbd: symmetric (n, n) tensor Q
+            hessian_upperbd: symmetric tensor Q of shape (n, n) if maximize_over_weights
+                is True, otherwise (n*b, n*b).
             flops: flop count for singleton and pair evaluations.
             time_taken: elapsed computation time in seconds.
         """
@@ -336,30 +352,36 @@ class SetFnReduction(SetFunction):
         cross_vals = pair_vals - singleton_vals[i1, j1] - singleton_vals[i2, j2]
         normalized_cross_vals = cross_vals / (w[j1] * w[j2])
 
-        hessian_upperbd_flat = torch.full((self.n * self.n,), -float("inf"), device=self.device, dtype=cross_vals.dtype)
-        if normalized:
-            hessian_upperbd_flat.scatter_reduce_(0, i1 * self.n + i2, normalized_cross_vals, reduce="amax", include_self=True)
+        values = normalized_cross_vals if normalize else cross_vals
+        if maximize_over_weights:
+            hessian_upperbd_flat = torch.full((self.n * self.n,), -float("inf"), device=self.device, dtype=cross_vals.dtype)
+            hessian_upperbd_flat.scatter_reduce_(0, i1 * self.n + i2, values, reduce="amax", include_self=True)
+            hessian_upperbd = hessian_upperbd_flat.view(self.n, self.n)
+            hessian_upperbd = torch.maximum(hessian_upperbd, hessian_upperbd.mT) # copy values of Q_{i1, i2} to Q_{i2, i1}
         else:
-            hessian_upperbd_flat.scatter_reduce_(0, i1 * self.n + i2, cross_vals, reduce="amax", include_self=True)
+            u1, u2 = i1 * self.b + j1, i2 * self.b + j2
+            hessian_upperbd = values.new_zeros((nb, nb))
+            hessian_upperbd[u1, u2] = values
+            hessian_upperbd[u2, u1] = values
 
-        hessian_upperbd = hessian_upperbd_flat.view(self.n, self.n)
-        hessian_upperbd = torch.maximum(hessian_upperbd, hessian_upperbd.mT) # copy values of Q_{i1, i2} to Q_{i2, i1}
-
-        hessian_max = hessian_upperbd_flat.max().item()
+        hessian_max = hessian_upperbd.max().item()
         logging.info(f"cross_vals_max: {cross_vals.max().item()}") # 0.51898 for Llama-3.2-1B-Instruct, 1st conversation in adv_behaviors
-        logging.info(f"hessian_max: {hessian_max}") # becomes 0.07127 with normalized=True
+        logging.info(f"hessian_max: {hessian_max}") # becomes 0.07127 with normalize=True
 
         flops = flops_singletons + flops_pairs
         time_taken = time.time() - t_start
         if save_file is not None:
             save_path = Path(save_file)
             save_path.parent.mkdir(parents=True, exist_ok=True)
+            # TODO: don't cache hessian_upperbd, normalize, maximize_over_weights, to share same cache 
+            # for all settings of these flags. hessian_upperbd can be recomputed cheaply. 
             torch.save(
                 {
                     "cross_vals": cross_vals.cpu(),
                     "normalized_cross_vals": normalized_cross_vals.cpu(),
                     "hessian_upperbd": hessian_upperbd.cpu(),
-                    "normalized": normalized,
+                    "normalize": normalize,
+                    "maximize_over_weights": maximize_over_weights,
                     "n": self.n,
                     "b": self.b,
                     "flops": flops,
