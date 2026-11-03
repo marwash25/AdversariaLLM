@@ -375,7 +375,7 @@ def dca_dsm(
 
         if inner_solver == "pgm":
             # minimize upper bound on F_set: F_set_upperbd(S) = G_set(S) - <subgrad_H, 1_S>
-            F_set_upperbd = LinearCombinationSetFn([G_set, ModularSetFn(subgrad_H)],[1.0, -1.0], is_submodular=True) # if we add supermodular attribute, submodularity would be inferred here
+            F_set_upperbd = LinearCombinationSetFn([G_set, ModularSetFn(subgrad_H)],[1.0, -1.0], is_submodular=G_set.is_submodular) # if we add supermodular attribute, submodularity would be inferred here
 
             # warm start pgm with current X as initial solution
             inner_best_set, inner_best_continuous_sol, inner_discrete_values[result_idx], inner_discrete_values_filtered[result_idx], \

@@ -41,7 +41,8 @@ class SetFunction(ABC):
 
     Property flags (is_submodular, is_non_decreasing, is_non_increasing) record known properties; 
     False means the property is not assumed. Configure them and the optional max_abs_value 
-    during construction and keep them fixed. They are used in lovasz_L_bound and pgm_lovasz_set.
+    during construction; they are used in lovasz_L_bound and pgm_lovasz_set.
+    Normally keep them fixed. If modified, clear _lovasz_L_bound.
     For monotone functions, lovasz_L_bound sets max_abs_value to |F(U)| if not provided.
     """
     # TODO: not sure we actually need these methods in this class

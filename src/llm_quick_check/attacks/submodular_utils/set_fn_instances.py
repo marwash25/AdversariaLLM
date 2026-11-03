@@ -1,11 +1,36 @@
 """Set function instances."""
 
 from math import sqrt
-
+import logging
 import torch
 from torch import Tensor
 
 from .set_functions import LinearCombinationSetFn, SetFunction
+
+
+class ZeroSetFn(SetFunction):
+    """Identically zero set function F(S) = 0."""
+
+    def __init__(self, n: int, b: int, device: torch.device):
+        super().__init__(
+            n, b, device, is_submodular=True, is_non_decreasing=True,
+            is_non_increasing=True, max_abs_value=0.0,
+        )
+
+    def lovasz_L_bound(self) -> tuple[float, int]:
+        return 0.0, 0
+
+    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
+        return torch.zeros(len(S_batch), dtype=torch.float64, device=self.device), 0
+
+    def _eval_chain(self, order: tuple[Tensor, Tensor]) -> tuple[Tensor, int, None]:
+        return torch.zeros(order[0].numel(), dtype=torch.float64, device=self.device), 0, None
+
+    def _eval_singletons(self) -> tuple[Tensor, int]:
+        return torch.zeros((self.n, self.b), dtype=torch.float64, device=self.device), 0
+
+    def _eval_singletons_removal_marginals(self) -> tuple[Tensor, int]:
+        return self.get_singleton_vals()
 
 
 class ModularSetFn(SetFunction):
@@ -112,7 +137,7 @@ class QuadraticSetFn(SetFunction):
 class SquaredCardinalitySetFn(SetFunction):
     """Squared cardinality function F(S) = 0.5 * alpha * |S|^2."""
 
-    def __init__(self, n: int, b: int, alpha: Tensor):
+    def __init__(self, alpha: Tensor, n: int, b: int):
         super().__init__(
             n, b, alpha.device, is_submodular=bool(alpha <= 0),
             is_non_decreasing=bool(alpha >= 0), is_non_increasing=bool(alpha <= 0),
@@ -147,19 +172,44 @@ class SquaredCardinalitySetFn(SetFunction):
 
 def setfn_submodular_decomp(
     F: SetFunction,
-    alpha: Tensor
+    alphas: Tensor,
+    valid_alphas: bool = False,
 ) -> tuple[SetFunction, SetFunction]:
     """Decompose a set function F: 2^([n] x [b]) -> R into the difference of two submodular set functions G and H:
         
-        F = G - H, with G = F + H and H(x) = 0.5 (alpha)_- |S|^2 
+        F = G - H, with G = F + H and H(S) = 0.5 * 1_S^T Q 1_S
 
-    where 
-        F(S ∪ {u1}) - F(S) - F(S ∪ {u1,u2}) + F(S ∪ {u2}) >= alpha for all S, and distrinct u_1, u_2 not in S
+    where alphas is a symmetric (n b, n b) matrix of pair-specific lower bounds on submodularity violation
+    for every distinct u_1, u_2 in [n] x [b]:
+
+        F(S ∪ {u1}) - F(S) - F(S ∪ {u1,u2}) + F(S ∪ {u2}) >= alphas[u_1, u_2] for all S s.t. u_1, u_2 not in S
+    or a scalar common lower bound (>= alphas for all distinct u_1, u_2)
+
+    and Q = min(alphas, 0) if alphas is a matrix, or Q = min(alphas, 0) * 1 1^T if it is a scalar;
+    H(S) = 0.5 min(alphas, 0) |S|^2 in this case.
+
+    Set valid_alphas to False if alphas are not true lower bounds but estimates. 
+
+    Matrix indices flatten (i, j) to i*b + j.
     """
-    assert alpha.dim() == 0, "alpha must be a scalar tensor"
-    assert alpha.device == F.device, "alpha and F must be on the same device"
-    alpha = torch.clamp(alpha, max=0)
+    assert alphas.dim() in (0, 2), "alphas must be a scalar or matrix tensor"
+    assert alphas.device == F.device, "alphas and F must be on the same device"
+    nonnegative_alphas = alphas >= 0
+    if alphas.dim() == 2:
+        nonnegative_alphas.fill_diagonal_(True)
+    if bool(nonnegative_alphas.all()):
+        logging.info("alphas >= 0 for all off-diagonals implies F is already submodular, returning F as G and zero set function as H")
+        H = ZeroSetFn(F.n, F.b, F.device)
+        if not F.is_submodular and valid_alphas:
+            F.is_submodular = True
+            F._lovasz_L_bound = None
+        return F, H
 
-    H = SquaredCardinalitySetFn(F.n, F.b, alpha)
-    G = LinearCombinationSetFn([F, H], [1.0, 1.0], is_submodular=True)
+    alphas = torch.clamp(alphas, max=0)
+
+    if alphas.dim() == 0:
+        H = SquaredCardinalitySetFn(alphas, F.n, F.b)
+    else:
+        H = QuadraticSetFn(alphas, F.n, F.b)
+    G = LinearCombinationSetFn([F, H], [1.0, 1.0], is_submodular=valid_alphas)
     return G, H

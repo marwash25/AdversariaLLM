@@ -11,7 +11,7 @@ from .lattice_functions import (
 from .lattice_fn_instances import ModularLatticeFn, QuadraticLatticeFn, latticefn_dr_submodular_decomp
 from .linear_combination import LinearCombinationMixin
 from .set_functions import LinearCombinationSetFn, SetFunction
-from .set_fn_instances import ModularSetFn, QuadraticSetFn, setfn_submodular_decomp
+from .set_fn_instances import ModularSetFn, QuadraticSetFn, ZeroSetFn, setfn_submodular_decomp
 from .setfn_reductions import (
     EneSubmodularSetFnReduction,
     EneReductionMap,
@@ -32,6 +32,7 @@ __all__ = [
     "ModularSetFn",
     "QuadraticLatticeFn",
     "QuadraticSetFn",
+    "ZeroSetFn",
     "latticefn_dr_submodular_decomp",
     "SequentialLatticeFunction",
     "SetFunction",

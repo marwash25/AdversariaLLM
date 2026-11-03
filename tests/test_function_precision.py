@@ -85,7 +85,7 @@ def test_set_evaluation_paths_return_float64(kind):
     if kind == "modular":
         fn = ModularSetFn(torch.ones(2, 2, dtype=torch.float32))
     elif kind == "cardinality":
-        fn = SquaredCardinalitySetFn(2, 2, torch.tensor(-0.51898, dtype=torch.float32))
+        fn = SquaredCardinalitySetFn(torch.tensor(-0.51898, dtype=torch.float32), 2, 2)
     else:
         fn = SetFnReduction(
             lambda x: (x.double().square().sum(dim=1), 0),

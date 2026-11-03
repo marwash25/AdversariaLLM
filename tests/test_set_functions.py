@@ -9,8 +9,10 @@ from llm_quick_check.attacks.submodular_utils import (
     EneReductionMap,
     LinearCombinationSetFn,
     ModularSetFn,
+    QuadraticSetFn,
     SetFnReduction,
     SetFunction,
+    ZeroSetFn,
     setfn_submodular_decomp,
 )
 from llm_quick_check.attacks.submodular_utils.setfn_reductions import BinaryRepresentationMap
@@ -32,6 +34,31 @@ class TableSetFunction(SetFunction):
         self.batch_calls += 1
         indices = [int((1 << (rows * self.b + cols)).sum()) for rows, cols in S_batch]
         return self.table[indices], 7 * len(indices)
+
+
+def test_zero_set_function_evaluations():
+    shape = (2, 3)
+    fn = ZeroSetFn(*shape, device=torch.device("cpu"))
+    assert fn.is_submodular and fn.is_non_decreasing and fn.is_non_increasing
+    assert fn.max_abs_value == 0.0 and fn.lovasz_L_bound() == (0.0, 0)
+    order = torch.unravel_index(torch.arange(fn.n * fn.b), shape)
+    empty = (order[0][:0], order[1][:0])
+    for sets in ([], [empty], [empty, order]):
+        values, flops = fn.eval_batch(sets)
+        torch.testing.assert_close(values, torch.zeros(len(sets), dtype=torch.float64))
+        assert flops == 0
+    with patch.object(fn, "_eval_batch", side_effect=AssertionError("unexpected set evaluation")):
+        for chain in (empty, (order[0][:1], order[1][:1]), order):
+            values, flops, auxiliary = fn.eval_chain(chain)
+            torch.testing.assert_close(values, torch.zeros(chain[0].numel(), dtype=torch.float64))
+            assert flops == 0 and auxiliary is None
+        for getter in (fn.get_singleton_vals, fn.get_singleton_removal_marginals):
+            values, flops = getter()
+            torch.testing.assert_close(values, torch.zeros(shape, dtype=torch.float64))
+            assert flops == 0 and getter()[0] is values
+        gradient, *_ = fn.subgradient_lovasz_extension(torch.ones(shape))
+        torch.testing.assert_close(gradient, torch.zeros(shape, dtype=torch.float64))
+        assert fn.lovasz_L_bound() == (0.0, 0)
 
 
 def test_singleton_removal_marginals_order_flops_and_cache():
@@ -124,7 +151,7 @@ def test_known_instance_properties():
     fn = ModularSetFn(torch.tensor([[1., -2.]]))
     assert fn.is_submodular and not fn.is_non_decreasing and not fn.is_non_increasing
     assert fn.lovasz_L_bound()[0] == pytest.approx(5 ** 0.5)
-    fn = SquaredCardinalitySetFn(1, 2, torch.tensor(-1.))
+    fn = SquaredCardinalitySetFn(torch.tensor(-1.), 1, 2)
     assert fn.is_submodular and fn.is_non_increasing and not fn.is_non_decreasing
     bound, flops = fn.lovasz_L_bound()
     assert bound == pytest.approx(2.5 ** 0.5) and flops == 0
@@ -155,7 +182,7 @@ def test_modular_singleton_arrays_need_no_set_evaluations():
 @pytest.mark.parametrize("shape", [(1, 1), (1, 2), (2, 3)])
 @pytest.mark.parametrize("alpha", [-2., 0., 3.])
 def test_squared_cardinality_lovasz_bound_matches_chain_gradient(shape, alpha):
-    fn = SquaredCardinalitySetFn(*shape, torch.tensor(alpha, dtype=torch.float64))
+    fn = SquaredCardinalitySetFn(torch.tensor(alpha, dtype=torch.float64), *shape)
     X = torch.arange(fn.n * fn.b, dtype=torch.float64).reshape(shape)
     gradient, *_ = fn.subgradient_lovasz_extension(X)
     with patch.object(fn, "_eval_batch", side_effect=AssertionError("unexpected set evaluation")):
@@ -168,7 +195,7 @@ def test_squared_cardinality_lovasz_bound_matches_chain_gradient(shape, alpha):
 @pytest.mark.parametrize("shape", [(1, 1), (2, 3)])
 @pytest.mark.parametrize("alpha", [-2., 0., 3.])
 def test_squared_cardinality_singleton_formulas_match_set_evaluation(shape, alpha):
-    fn = SquaredCardinalitySetFn(*shape, torch.tensor(alpha, dtype=torch.float64))
+    fn = SquaredCardinalitySetFn(torch.tensor(alpha, dtype=torch.float64), *shape)
     expected_singletons, _ = SetFunction._eval_singletons(fn)
     expected_removals, _ = SetFunction._eval_singletons_removal_marginals(fn)
     with patch.object(fn, "_eval_batch", side_effect=AssertionError("unexpected set evaluation")):
@@ -370,7 +397,7 @@ def test_specialized_chain_evaluation_bypasses_batch_evaluation():
 )
 def test_linear_combination_infers_properties(alphas, expected):
     increasing = ModularSetFn(torch.ones(2, 2))
-    decreasing = SquaredCardinalitySetFn(2, 2, torch.tensor(-1.))
+    decreasing = SquaredCardinalitySetFn(torch.tensor(-1.), 2, 2)
     unknown = TableSetFunction()
     fn = LinearCombinationSetFn([increasing, decreasing, unknown], alphas)
     assert (fn.is_submodular, fn.is_non_decreasing, fn.is_non_increasing) == expected
@@ -568,42 +595,114 @@ def test_modular_set_function_distinguishes_ene_colliding_sets():
         assert auxiliary_data is None
 
 
-def test_setfn_submodular_decomp_values_and_slack():
+def test_setfn_submodular_decomp_matrix_bounds_for_all_subsets():
     F = TableSetFunction()
-    alpha = torch.tensor(-9.0, dtype=torch.float64)
-    G, H = setfn_submodular_decomp(F, alpha)
-    empty = torch.empty(0, dtype=torch.long)
-    S_batch = [
-        (empty, empty),
-        (torch.tensor([0]), torch.tensor([0])),
-        (torch.tensor([0, 1]), torch.tensor([0, 1])),
-    ]
+    alphas = torch.zeros(4, 4, dtype=torch.float64)
+    pair_slacks = []
+    for u in range(4):
+        for v in range(u + 1, 4):
+            masks = [s for s in range(16) if not s & ((1 << u) | (1 << v))]
+            slacks = torch.stack([
+                F.table[s | (1 << u)] + F.table[s | (1 << v)]
+                - F.table[s] - F.table[s | (1 << u) | (1 << v)] for s in masks
+            ])
+            alphas[u, v] = alphas[v, u] = slacks.min()
+            pair_slacks.extend((s, u, v, slack) for s, slack in zip(masks, slacks))
+    alphas.diagonal().copy_(torch.tensor([-2., 3., 0., 1.]))
+    original_alphas = alphas.clone()
+    G, H = setfn_submodular_decomp(F, alphas=alphas, valid_alphas=True)
+    assert isinstance(H, QuadraticSetFn) and G.is_submodular and H.is_submodular
+    torch.testing.assert_close(alphas, original_alphas)
+    indicators = ((torch.arange(16)[:, None] >> torch.arange(4)) & 1).double()
+    sets = [x.reshape(2, 2).nonzero(as_tuple=True) for x in indicators]
+    Gvalues, _ = G.eval_batch(sets)
+    Hvalues, _ = H.eval_batch(sets)
+    Q = alphas.double().clamp(max=0)
+    torch.testing.assert_close(Hvalues, 0.5 * torch.einsum("bi,ij,bj->b", indicators, Q, indicators))
+    torch.testing.assert_close(Gvalues - Hvalues, F.table)
+    for s, u, v, F_slack in pair_slacks:
+        for values, expected in ((Hvalues, -Q[u, v]), (Gvalues, F_slack - Q[u, v])):
+            slack = values[s | (1 << u)] + values[s | (1 << v)] - values[s] - values[s | (1 << u) | (1 << v)]
+            torch.testing.assert_close(slack, expected)
+            assert slack >= 0
 
-    Fvalues, _ = F(S_batch)
-    Gvalues, _ = G(S_batch)
-    Hvalues, _ = H(S_batch)
-    torch.testing.assert_close(Hvalues, torch.tensor([0.0, -4.5, -18.0], dtype=torch.float64))
-    torch.testing.assert_close(Gvalues - Hvalues, Fvalues)
 
-    # H contributes -alpha to every pairwise submodularity slack.
-    singleton_01 = (torch.tensor([0]), torch.tensor([1]))
-    pair = (torch.tensor([0, 0]), torch.tensor([0, 1]))
-    G_slack = Gvalues[1] + G.eval_single(singleton_01)[0] - Gvalues[0] - G.eval_single(pair)[0]
-    H_slack = Hvalues[1] + H.eval_single(singleton_01)[0] - Hvalues[0] - H.eval_single(pair)[0]
-    torch.testing.assert_close(G_slack, torch.tensor(15.0, dtype=torch.float64))
-    torch.testing.assert_close(H_slack, -alpha)
-
-
-def test_setfn_submodular_decomp_clamps_positive_alpha_to_zero():
+def test_setfn_submodular_decomp_constant_matrix_matches_scalar():
     F = TableSetFunction()
-    G, H = setfn_submodular_decomp(F, torch.tensor(2.0, dtype=torch.float64))
-    S = (torch.tensor([0, 1]), torch.tensor([0, 1]))
+    alpha = -30.  # Valid common lower bound for every pairwise slack in F.
+    scalar_G, scalar_H = setfn_submodular_decomp(F, torch.tensor(alpha), valid_alphas=True)
+    matrix_G, matrix_H = setfn_submodular_decomp(F, torch.full((4, 4), alpha), valid_alphas=True)
+    assert isinstance(scalar_H, SquaredCardinalitySetFn)
+    assert isinstance(matrix_H, QuadraticSetFn)
+    assert scalar_G.is_submodular and matrix_G.is_submodular
+    indicators = ((torch.arange(16)[:, None] >> torch.arange(4)) & 1)
+    sets = [x.reshape(2, 2).nonzero(as_tuple=True) for x in indicators]
+    expected_H = 0.5 * alpha * indicators.sum(dim=1).double().square()
+    for G, H in ((scalar_G, scalar_H), (matrix_G, matrix_H)):
+        torch.testing.assert_close(H.eval_batch(sets)[0], expected_H)
+        torch.testing.assert_close(G.eval_batch(sets)[0] - expected_H, F.table)
 
-    Fvalue, _ = F(S)
-    Gvalue, _ = G(S)
-    Hvalue, _ = H(S)
-    torch.testing.assert_close(Gvalue, Fvalue)
-    torch.testing.assert_close(Hvalue, torch.tensor(0.0, dtype=torch.float64))
+
+@pytest.mark.parametrize("alpha,matrix,known_submodular,valid_alphas", [
+    (0., False, False, True),  # Certify from a scalar bound.
+    (2., True, False, True),   # Certify from off-diagonal matrix bounds.
+    (0., True, False, False),  # Estimates must not certify a non-submodular F.
+    (2., False, False, False),
+    (0., False, True, False),  # Preserve previously known submodularity and caches.
+    (2., True, True, True),
+])
+def test_setfn_submodular_decomp_nonnegative_bounds_use_zero(alpha, matrix, known_submodular, valid_alphas):
+    indicators = ((torch.arange(16)[:, None] >> torch.arange(4)) & 1).double()
+    if known_submodular:
+        F = SquaredCardinalitySetFn(torch.tensor(-2.), 2, 2)
+    else:
+        F = TableSetFunction()
+        if valid_alphas:
+            F.table = -indicators.sum(dim=1).square()  # Pairwise slack is 2.
+    cached_bound, _ = F.lovasz_L_bound()
+    alphas = torch.full((4, 4) if matrix else (), alpha)
+    if matrix:
+        alphas.fill_diagonal_(-3.)  # Diagonal bounds do not affect submodularity.
+    original_alphas = alphas.clone()
+    G, H = setfn_submodular_decomp(F, alphas, valid_alphas=valid_alphas)
+    torch.testing.assert_close(alphas, original_alphas)
+    assert isinstance(H, ZeroSetFn) and G is F
+    assert F.is_submodular == (known_submodular or valid_alphas)
+    assert F._lovasz_L_bound == (None if valid_alphas and not known_submodular else cached_bound)
+    sets = [x.reshape(2, 2).nonzero(as_tuple=True) for x in indicators]
+    torch.testing.assert_close(G.eval_batch(sets)[0], F.eval_batch(sets)[0])
+    torch.testing.assert_close(H.eval_batch(sets)[0], torch.zeros(16, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("matrix", [False, True])
+def test_setfn_submodular_decomp_estimated_negative_bounds_do_not_certify(matrix):
+    F = QuadraticSetFn(torch.tensor([[2., 4.], [4., -4.]]), n=1, b=2)
+    alphas = torch.full((2, 2) if matrix else (), -1.)  # True pairwise slack is -4.
+    G, H = setfn_submodular_decomp(F, alphas)  # Defaults to untrusted bounds.
+    assert not F.is_submodular and not G.is_submodular and H.is_submodular
+    indicators = torch.tensor([[0, 0], [1, 0], [0, 1], [1, 1]])
+    sets = [x.reshape(1, 2).nonzero(as_tuple=True) for x in indicators]
+    Gvalues, _ = G.eval_batch(sets)
+    torch.testing.assert_close(Gvalues - H.eval_batch(sets)[0], F.eval_batch(sets)[0])
+    assert (Gvalues[1] + Gvalues[2] - Gvalues[0] - Gvalues[3]).item() == -3.
+
+
+def test_setfn_submodular_decomp_recomputes_bound_after_certifying_submodularity():
+    F = TableSetFunction()
+    indicators = ((torch.arange(16)[:, None] >> torch.arange(4)) & 1).double()
+    F.table = indicators.sum(dim=1)  # Cardinality, with only monotonicity declared.
+    F.is_non_decreasing = True
+    assert F.lovasz_L_bound()[0] == 4.
+    G, _ = setfn_submodular_decomp(F, torch.tensor(0.), valid_alphas=True)
+    assert G is F and F.is_submodular
+    assert F.lovasz_L_bound()[0] == 2.
+    assert F.lovasz_L_bound() == (2., 0)
+
+
+def test_setfn_submodular_decomp_single_element_matrix_needs_no_correction():
+    F = ModularSetFn(torch.tensor([[-2.]]))
+    G, H = setfn_submodular_decomp(F, torch.tensor([[-3.]]))
+    assert G is F and isinstance(H, ZeroSetFn)
 
 
 @pytest.mark.parametrize(
