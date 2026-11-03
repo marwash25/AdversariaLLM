@@ -364,9 +364,8 @@ class SetFnReduction(SetFunction):
             hessian_upperbd[u1, u2] = values
             hessian_upperbd[u2, u1] = values
 
-        hessian_max = hessian_upperbd.max().item()
-        logging.info(f"cross_vals_max: {cross_vals.max().item()}") # 0.51898 for Llama-3.2-1B-Instruct, 1st conversation in adv_behaviors
-        logging.info(f"hessian_max: {hessian_max}") # becomes 0.07127 with normalize=True
+        logging.info(f"Cross values max: {cross_vals.max().item()}") # 0.51898 for Llama-3.2-1B-Instruct, 1st conversation in adv_behaviors
+        logging.info(f"Normalized cross values max: {normalized_cross_vals.max().item()}") # becomes 0.07127 
 
         flops = flops_singletons + flops_pairs
         time_taken = time.time() - t_start
