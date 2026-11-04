@@ -368,7 +368,7 @@ def dca_dsm(
     # no need to compute initial obj value, it will be computed in first inner iteration
     initialization_time = time.time() - time_start
 
-    for iter in (pbar := trange(num_outer_steps, file=sys.stdout)):
+    for iter in trange(num_outer_steps, file=sys.stdout):
         result_idx = iter + 1
         tie_breaker = torch.randperm(n * b, device=X.device, dtype=torch.long).view(n, b) if tie_break == "random" else None
         subgrad_H, _, Hvalues, flops_subgrad_H, x_chain = H_set.subgradient_lovasz_extension(X, tie_breaker) # subgrad_H is (n, b)
@@ -428,6 +428,12 @@ def dca_dsm(
             # TODO: add flops for prefill to initial step flops as done in GCG if we do prefill later
             times[0] = initialization_time + inner_times[result_idx][0]
             flops[0] = inner_flops[result_idx][0]
+            logging.info(
+                f"DCA initialization: "
+                f"Discrete obj value: {discrete_obj_values[0]}, "
+                f"Discrete obj value filtered: {discrete_obj_values_filtered[0]}, "
+                f"Continuous obj value: {continuous_obj_values[0]}"
+            )
 
         # TODO: check if complement set is better, use that as current sol instead. See Prop G.8 in DSMin paper.
         discrete_obj_values[result_idx] = F_round
@@ -438,8 +444,13 @@ def dca_dsm(
         # flops_subgrad_H is 0 since current H doesn't involve a forward pass of the model, but keeping it to handle general case
         flops[result_idx] = sum(inner_flops[result_idx][1 if iter == 0 else 0:]) + flops_subgrad_H + flops_subgrad_F
 
-        pbar.set_postfix({"Discrete obj value": discrete_obj_values[result_idx], "Discrete obj value filtered": discrete_obj_values_filtered[result_idx], \
-        "Continuous obj value": continuous_obj_values[result_idx], "Inner duality gap reached": inner_duality_gaps[result_idx][-1]})
+        logging.info(
+            f"DCA outer step {result_idx}: "
+            f"Discrete obj value: {discrete_obj_values[result_idx]}, "
+            f"Discrete obj value filtered: {discrete_obj_values_filtered[result_idx]}, "
+            f"Continuous obj value: {continuous_obj_values[result_idx]}, "
+            f"Inner duality gap reached: {inner_duality_gaps[result_idx][-1]}"
+        )
 
         if prev_cont_value - continuous_obj_values[result_idx] <= outer_tol:
             F_best_neighbor, best_neighbor, F_best_neighbor_filtered, best_neighbor_filtered, flops_local_search = F_set.get_best_neighbors(
