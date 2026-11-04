@@ -227,7 +227,7 @@ def pgm_lovasz_set(
         if iter == 0:
             flops[iter] += flops_L + flops_trimming
 
-        pbar.set_postfix({"Discrete obj value": discrete_obj_values[iter], "Discrete obj value filtered": discrete_obj_values_filtered[iter], "Continuous obj value": continuous_obj_values[iter], "Duality gap": duality_gaps[iter]})
+        pbar.set_postfix({"Discrete obj value": discrete_obj_values[iter], "Discrete obj value filtered": discrete_obj_values_filtered[iter], "Continuous obj value": continuous_obj_values[iter], "Best discrete obj value": best_discrete_obj, "Duality gap": duality_gaps[iter]})
         if gap_tol is not None and duality_gaps[iter] <= gap_tol:
             logging.info(f"Duality gap {duality_gap:.4f} <= tolerance {gap_tol:.4f} reached after {iter} iterations, stopping.")
             break
