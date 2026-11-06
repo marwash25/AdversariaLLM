@@ -11,7 +11,14 @@ from .lattice_functions import (
 from .lattice_fn_instances import ModularLatticeFn, QuadraticLatticeFn, latticefn_dr_submodular_decomp
 from .linear_combination import LinearCombinationMixin
 from .set_functions import LinearCombinationSetFn, SetFunction
-from .set_fn_instances import ModularSetFn, QuadraticSetFn, ZeroSetFn, setfn_submodular_decomp
+from .set_fn_instances import (
+    CardinalityCutSetFn,
+    ModularSetFn,
+    QuadraticSetFn,
+    WeightedCutSetFn,
+    ZeroSetFn,
+    setfn_submodular_decomp,
+)
 from .setfn_reductions import (
     EneSubmodularSetFnReduction,
     EneReductionMap,
@@ -21,6 +28,7 @@ from .dsm_optimizers import pgm_lovasz_set, dca_dsm, make_lattice_prefix_filter,
 
 __all__ = [
     "CallableLatticeFunction",
+    "CardinalityCutSetFn",
     "LinearCombinationLatticeFn",
     "LinearCombinationMixin",
     "LinearCombinationSetFn",
@@ -32,6 +40,7 @@ __all__ = [
     "ModularSetFn",
     "QuadraticLatticeFn",
     "QuadraticSetFn",
+    "WeightedCutSetFn",
     "ZeroSetFn",
     "latticefn_dr_submodular_decomp",
     "SequentialLatticeFunction",

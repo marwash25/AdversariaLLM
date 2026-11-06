@@ -134,50 +134,114 @@ class QuadraticSetFn(SetFunction):
         return marginals.reshape(self.n, self.b), 0
 
 
-class SquaredCardinalitySetFn(SetFunction):
-    """Squared cardinality function F(S) = 0.5 * alpha * |S|^2."""
+class WeightedCutSetFn(QuadraticSetFn):
+    """Weighted Cut set function F(S) = 0.5 1_S^\top W 1_{U\setminus S} 
 
-    def __init__(self, alpha: Tensor, n: int, b: int):
+    Q is symmetric with zero diagonal and shape (n*b, n*b). 
+    Flat index i*b + j represents element (i, j).
+
+    F(S) = 0.5 * 1_S^T Q 1_S, with Q = (diag(W 1) - W). 
+    The inherited self.Q stores this Laplacian, not the input weight matrix.
+    """
+
+    def __init__(self, Q: Tensor, n: int, b: int):
+        assert Q.shape == (n * b, n * b), "Q must have shape (n*b, n*b)"
+        assert bool((Q.diagonal() == 0).all()), "Q must have zero diagonal"
+        weights = Q.double()
+        laplacian = -weights
+        laplacian.diagonal().copy_(weights.sum(dim=1))
+        super().__init__(laplacian, n, b)
+
+
+class SquaredCardinalitySetFn(SetFunction):
+    """Squared cardinality function F(S) = 0.5 * a * |S|^2."""
+
+    def __init__(self, a: Tensor, n: int, b: int):
         super().__init__(
-            n, b, alpha.device, is_submodular=bool(alpha <= 0),
-            is_non_decreasing=bool(alpha >= 0), is_non_increasing=bool(alpha <= 0),
+            n, b, a.device, is_submodular=bool(a <= 0),
+            is_non_decreasing=bool(a >= 0), is_non_increasing=bool(a <= 0),
         )
-        self.alpha = alpha.double()
+        self.a = a.double()
 
     def lovasz_L_bound(self) -> tuple[float, int]:
-        """Return the cached exact bound |alpha| sqrt(m(4m^2 - 1)/12), where m = n*b.
+        """Return the cached exact bound |a| sqrt(m(4m^2 - 1)/12), where m = n*b.
 
-        Gradients of f_L are permutations of g such that g_j = alpha * (j - 1/2) for j in [m]
+        Subgradients of f_L are permutations of y such that y_j = a * (j - 1/2) for j in [m]
         """
         if self._lovasz_L_bound is None:
             m = self.n * self.b
-            self._lovasz_L_bound = abs(self.alpha.item()) * sqrt(m * (4 * m * m - 1) / 12)
+            self._lovasz_L_bound = abs(self.a.item()) * sqrt(m * (4 * m * m - 1) / 12)
         return self._lovasz_L_bound, 0
 
     def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
-        cardinalities = self.alpha.new_tensor([rows.numel() for rows, _ in S_batch])
-        return 0.5 * self.alpha * cardinalities.square(), 0
+        cardinalities = self.a.new_tensor([rows.numel() for rows, _ in S_batch])
+        return 0.5 * self.a * cardinalities.square(), 0
 
     def _eval_chain(self, order: tuple[Tensor, Tensor]) -> tuple[Tensor, int, None]:
         cardinalities = torch.arange(
-            1, order[0].numel() + 1, dtype=self.alpha.dtype, device=self.device
+            1, order[0].numel() + 1, dtype=self.a.dtype, device=self.device
         )
-        return 0.5 * self.alpha * cardinalities.square(), 0, None
+        return 0.5 * self.a * cardinalities.square(), 0, None
 
     def _eval_singletons(self) -> tuple[Tensor, int]:
-        return (0.5 * self.alpha).expand(self.n, self.b), 0
+        return (0.5 * self.a).expand(self.n, self.b), 0
 
     def _eval_singletons_removal_marginals(self) -> tuple[Tensor, int]:
-        return (self.alpha * (self.n * self.b - 0.5)).expand(self.n, self.b), 0
+        return (self.a * (self.n * self.b - 0.5)).expand(self.n, self.b), 0
+
+
+class CardinalityCutSetFn(SetFunction):
+    """Cardinality cut function F(S) = 0.5 * a * |S| * (n*b - |S|)."""
+
+    def __init__(self, a: Tensor, n: int, b: int):
+        assert a.dim() == 0, "a must be a scalar tensor"
+        self.a = a.double()
+        is_zero = (n * b) == 1 or self.a.item() == 0
+        super().__init__(
+            n, b, a.device,
+            is_submodular=is_zero or bool(self.a >= 0),
+            is_non_decreasing=is_zero,
+            is_non_increasing=is_zero,
+        )
+
+    def lovasz_L_bound(self) -> tuple[float, int]:
+        """Exact bound |a| sqrt(m(m^2 - 1)/12), where m = n*b.
+
+        Subgradients of f_L are permutations of y such that y_j = a*(m + 1 - 2*j)/2 for j in [m].
+        """
+        if self._lovasz_L_bound is None:
+            m = self.n * self.b
+            self._lovasz_L_bound = abs(self.a.item()) * sqrt(m * (m * m - 1) / 12)
+        return self._lovasz_L_bound, 0
+
+    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
+        cardinalities = self.a.new_tensor([rows.numel() for rows, _ in S_batch])
+        return 0.5 * self.a * cardinalities * (self.n * self.b - cardinalities), 0
+
+    def _eval_chain(self, order: tuple[Tensor, Tensor]) -> tuple[Tensor, int, None]:
+        cardinalities = torch.arange(
+            1, order[0].numel() + 1, dtype=self.a.dtype, device=self.device
+        )
+        values = 0.5 * self.a * cardinalities * (self.n * self.b - cardinalities)
+        return values, 0, None
+
+    def _eval_singletons(self) -> tuple[Tensor, int]:
+        return (0.5 * self.a * (self.n * self.b - 1)).expand(self.n, self.b), 0
+
+    def _eval_singletons_removal_marginals(self) -> tuple[Tensor, int]:
+        return (-0.5 * self.a * (self.n * self.b - 1)).expand(self.n, self.b), 0
+
 
 def setfn_submodular_decomp(
     F: SetFunction,
     alphas: Tensor,
+    *,
     valid_alphas: bool = False,
+    use_cut: bool = False,
 ) -> tuple[SetFunction, SetFunction]:
     """Decompose a set function F: 2^([n] x [b]) -> R into the difference of two submodular set functions G and H:
         
-        F = G - H, with G = F + H and H(S) = 0.5 * 1_S^T Q 1_S
+        F = G - H, with G = F + H and H a quadratic set function
 
     where alphas is a symmetric (n b, n b) matrix of pair-specific lower bounds on submodularity violation
     for every distinct u_1, u_2 in [n] x [b]:
@@ -185,8 +249,13 @@ def setfn_submodular_decomp(
         F(S ∪ {u1}) - F(S) - F(S ∪ {u1,u2}) + F(S ∪ {u2}) >= alphas[u_1, u_2] for all S s.t. u_1, u_2 not in S
     or a scalar common lower bound (>= alphas for all distinct u_1, u_2)
 
-    and Q = min(alphas, 0) if alphas is a matrix, or Q = min(alphas, 0) * 1 1^T if it is a scalar;
-    H(S) = 0.5 min(alphas, 0) |S|^2 in this case.
+    With use_cut=False, H is a QuadraticSetFn with Q = min(alphas, 0) if alphas is a matrix,
+    or SquaredCardinalitySetFn with a = min(alphas, 0) if it is a scalar
+
+    With use_cut=True, H is a WeightedCutSetFn with W = -min(alphas, 0)
+    or CardinalityCutSetFn a = -min(alphas, 0) if it is a scalar. 
+    
+    Nonnegative bounds return H = ZeroSetFn regardless of use_cut.
 
     Set valid_alphas to False if alphas are not true lower bounds but estimates. 
 
@@ -208,7 +277,12 @@ def setfn_submodular_decomp(
     alphas = torch.clamp(alphas, max=0)
 
     if alphas.dim() == 0:
-        H = SquaredCardinalitySetFn(alphas, F.n, F.b)
+        H = (CardinalityCutSetFn(-alphas, F.n, F.b) if use_cut
+             else SquaredCardinalitySetFn(alphas, F.n, F.b))
+    elif use_cut:
+        weights = -alphas
+        weights.fill_diagonal_(0)
+        H = WeightedCutSetFn(weights, F.n, F.b)
     else:
         H = QuadraticSetFn(alphas, F.n, F.b)
     G = LinearCombinationSetFn([F, H], [1.0, 1.0], is_submodular=valid_alphas)

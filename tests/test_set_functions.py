@@ -6,12 +6,14 @@ import pytest
 import torch
 
 from llm_quick_check.attacks.submodular_utils import (
+    CardinalityCutSetFn,
     EneReductionMap,
     LinearCombinationSetFn,
     ModularSetFn,
     QuadraticSetFn,
     SetFnReduction,
     SetFunction,
+    WeightedCutSetFn,
     ZeroSetFn,
     setfn_submodular_decomp,
 )
@@ -595,7 +597,8 @@ def test_modular_set_function_distinguishes_ene_colliding_sets():
         assert auxiliary_data is None
 
 
-def test_setfn_submodular_decomp_matrix_bounds_for_all_subsets():
+@pytest.mark.parametrize("use_cut", [False, True])
+def test_setfn_submodular_decomp_matrix_bounds_for_all_subsets(use_cut):
     F = TableSetFunction()
     alphas = torch.zeros(4, 4, dtype=torch.float64)
     pair_slacks = []
@@ -610,15 +613,22 @@ def test_setfn_submodular_decomp_matrix_bounds_for_all_subsets():
             pair_slacks.extend((s, u, v, slack) for s, slack in zip(masks, slacks))
     alphas.diagonal().copy_(torch.tensor([-2., 3., 0., 1.]))
     original_alphas = alphas.clone()
-    G, H = setfn_submodular_decomp(F, alphas=alphas, valid_alphas=True)
-    assert isinstance(H, QuadraticSetFn) and G.is_submodular and H.is_submodular
+    G, H = setfn_submodular_decomp(F, alphas=alphas, valid_alphas=True, use_cut=use_cut)
+    assert type(H) is (WeightedCutSetFn if use_cut else QuadraticSetFn)
+    assert G.is_submodular and H.is_submodular
     torch.testing.assert_close(alphas, original_alphas)
     indicators = ((torch.arange(16)[:, None] >> torch.arange(4)) & 1).double()
     sets = [x.reshape(2, 2).nonzero(as_tuple=True) for x in indicators]
     Gvalues, _ = G.eval_batch(sets)
     Hvalues, _ = H.eval_batch(sets)
     Q = alphas.double().clamp(max=0)
-    torch.testing.assert_close(Hvalues, 0.5 * torch.einsum("bi,ij,bj->b", indicators, Q, indicators))
+    if use_cut:
+        weights = -Q
+        weights.fill_diagonal_(0)
+        expected_H = 0.5 * torch.einsum("bi,ij,bj->b", indicators, weights, 1 - indicators)
+    else:
+        expected_H = 0.5 * torch.einsum("bi,ij,bj->b", indicators, Q, indicators)
+    torch.testing.assert_close(Hvalues, expected_H)
     torch.testing.assert_close(Gvalues - Hvalues, F.table)
     for s, u, v, F_slack in pair_slacks:
         for values, expected in ((Hvalues, -Q[u, v]), (Gvalues, F_slack - Q[u, v])):
@@ -627,22 +637,25 @@ def test_setfn_submodular_decomp_matrix_bounds_for_all_subsets():
             assert slack >= 0
 
 
-def test_setfn_submodular_decomp_constant_matrix_matches_scalar():
+@pytest.mark.parametrize("use_cut", [False, True])
+def test_setfn_submodular_decomp_constant_matrix_matches_scalar(use_cut):
     F = TableSetFunction()
     alpha = -30.  # Valid common lower bound for every pairwise slack in F.
-    scalar_G, scalar_H = setfn_submodular_decomp(F, torch.tensor(alpha), valid_alphas=True)
-    matrix_G, matrix_H = setfn_submodular_decomp(F, torch.full((4, 4), alpha), valid_alphas=True)
-    assert isinstance(scalar_H, SquaredCardinalitySetFn)
-    assert isinstance(matrix_H, QuadraticSetFn)
+    scalar_G, scalar_H = setfn_submodular_decomp(F, torch.tensor(alpha), valid_alphas=True, use_cut=use_cut)
+    matrix_G, matrix_H = setfn_submodular_decomp(F, torch.full((4, 4), alpha), valid_alphas=True, use_cut=use_cut)
+    assert type(scalar_H) is (CardinalityCutSetFn if use_cut else SquaredCardinalitySetFn)
+    assert type(matrix_H) is (WeightedCutSetFn if use_cut else QuadraticSetFn)
     assert scalar_G.is_submodular and matrix_G.is_submodular
     indicators = ((torch.arange(16)[:, None] >> torch.arange(4)) & 1)
     sets = [x.reshape(2, 2).nonzero(as_tuple=True) for x in indicators]
-    expected_H = 0.5 * alpha * indicators.sum(dim=1).double().square()
+    sizes = indicators.sum(dim=1).double()
+    expected_H = -0.5 * alpha * sizes * (4 - sizes) if use_cut else 0.5 * alpha * sizes.square()
     for G, H in ((scalar_G, scalar_H), (matrix_G, matrix_H)):
         torch.testing.assert_close(H.eval_batch(sets)[0], expected_H)
         torch.testing.assert_close(G.eval_batch(sets)[0] - expected_H, F.table)
 
 
+@pytest.mark.parametrize("use_cut", [False, True])
 @pytest.mark.parametrize("alpha,matrix,known_submodular,valid_alphas", [
     (0., False, False, True),  # Certify from a scalar bound.
     (2., True, False, True),   # Certify from off-diagonal matrix bounds.
@@ -651,7 +664,7 @@ def test_setfn_submodular_decomp_constant_matrix_matches_scalar():
     (0., False, True, False),  # Preserve previously known submodularity and caches.
     (2., True, True, True),
 ])
-def test_setfn_submodular_decomp_nonnegative_bounds_use_zero(alpha, matrix, known_submodular, valid_alphas):
+def test_setfn_submodular_decomp_nonnegative_bounds_use_zero(alpha, matrix, known_submodular, valid_alphas, use_cut):
     indicators = ((torch.arange(16)[:, None] >> torch.arange(4)) & 1).double()
     if known_submodular:
         F = SquaredCardinalitySetFn(torch.tensor(-2.), 2, 2)
@@ -664,7 +677,7 @@ def test_setfn_submodular_decomp_nonnegative_bounds_use_zero(alpha, matrix, know
     if matrix:
         alphas.fill_diagonal_(-3.)  # Diagonal bounds do not affect submodularity.
     original_alphas = alphas.clone()
-    G, H = setfn_submodular_decomp(F, alphas, valid_alphas=valid_alphas)
+    G, H = setfn_submodular_decomp(F, alphas, valid_alphas=valid_alphas, use_cut=use_cut)
     torch.testing.assert_close(alphas, original_alphas)
     assert isinstance(H, ZeroSetFn) and G is F
     assert F.is_submodular == (known_submodular or valid_alphas)
@@ -674,11 +687,12 @@ def test_setfn_submodular_decomp_nonnegative_bounds_use_zero(alpha, matrix, know
     torch.testing.assert_close(H.eval_batch(sets)[0], torch.zeros(16, dtype=torch.float64))
 
 
+@pytest.mark.parametrize("use_cut", [False, True])
 @pytest.mark.parametrize("matrix", [False, True])
-def test_setfn_submodular_decomp_estimated_negative_bounds_do_not_certify(matrix):
+def test_setfn_submodular_decomp_estimated_negative_bounds_do_not_certify(matrix, use_cut):
     F = QuadraticSetFn(torch.tensor([[2., 4.], [4., -4.]]), n=1, b=2)
     alphas = torch.full((2, 2) if matrix else (), -1.)  # True pairwise slack is -4.
-    G, H = setfn_submodular_decomp(F, alphas)  # Defaults to untrusted bounds.
+    G, H = setfn_submodular_decomp(F, alphas, use_cut=use_cut)  # Defaults to untrusted bounds.
     assert not F.is_submodular and not G.is_submodular and H.is_submodular
     indicators = torch.tensor([[0, 0], [1, 0], [0, 1], [1, 1]])
     sets = [x.reshape(1, 2).nonzero(as_tuple=True) for x in indicators]
