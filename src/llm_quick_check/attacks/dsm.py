@@ -466,7 +466,7 @@ class DSMAttack(Attack):
                 logging.info(f"Decompose F_set into the difference of two submodular functions G_set and H_set")
                 alphas = -hessian_upperbd
                 #TODO: set to valid_alphas to True when we switch to valid bounds
-                G_set, H_set = setfn_submodular_decomp(F_set, alphas, valid_alphas=False, use_cut=True) 
+                G_set, H_set = setfn_submodular_decomp(F_set, alphas, valid_alphas=False) 
 
             setup_time = time.time() - t_start + time_cached_hessian_bd
             setup_flops = loss_0_flops + flops_F_singletons + flops_hessian_bd

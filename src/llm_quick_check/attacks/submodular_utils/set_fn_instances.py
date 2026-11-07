@@ -133,7 +133,7 @@ class QuadraticSetFn(SetFunction):
         marginals = (self._negative_row_sums + self._positive_row_sums) + self._half_diag
         return marginals.reshape(self.n, self.b), 0
 
-
+# TODO: remove this function if not used 
 class WeightedCutSetFn(QuadraticSetFn):
     """Weighted Cut set function F(S) = 0.5 1_S^\top W 1_{U\setminus S} 
 
@@ -190,6 +190,7 @@ class SquaredCardinalitySetFn(SetFunction):
         return (self.a * (self.n * self.b - 0.5)).expand(self.n, self.b), 0
 
 
+# TODO: remove this function if not used 
 class CardinalityCutSetFn(SetFunction):
     """Cardinality cut function F(S) = 0.5 * a * |S| * (n*b - |S|)."""
 
@@ -254,7 +255,7 @@ def setfn_submodular_decomp(
 
     With use_cut=True, H is a WeightedCutSetFn with W = -min(alphas, 0)
     or CardinalityCutSetFn a = -min(alphas, 0) if it is a scalar. 
-    
+
     Nonnegative bounds return H = ZeroSetFn regardless of use_cut.
 
     Set valid_alphas to False if alphas are not true lower bounds but estimates. 
