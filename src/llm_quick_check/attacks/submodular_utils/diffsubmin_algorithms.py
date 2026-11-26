@@ -1,5 +1,5 @@
 """
-Difference of submodular minimization optimizers
+Difference of submodular minimization algorithms
 """
 import torch
 from typing import Literal
