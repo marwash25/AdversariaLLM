@@ -402,10 +402,9 @@ class SetFunction(ABC):
 
 @dataclass
 class SetFunctionState:
-    """Mutable set, stored function value, and optional subclass-specific cache.
+    """State to use with SequentialSetFunction
 
-    add/remove update S and any cache; the caller assigns the queried value
-    afterward. Each independently evolving set must have its own state/cache.
+    Contains a mutable set, its function value, and optional subclass-specific cache.
     """
 
     S: tuple[Tensor, Tensor]
@@ -415,33 +414,17 @@ class SetFunctionState:
 
 class SequentialSetFunction(SetFunction):
     """Base class for sequential set function F: 2^U -> R, U:= [n] x [b]
-    
-    eval_state(S) initializes a state and returns (state, flops).
-    eval_add/eval_remove return (value, flops) without changing the state.
-    add/remove update state.S and any cache in place, return None, and neither
-    evaluate the function nor update state.value. Accept a queried move with:
 
-        value, flops = F.eval_add(state, u)
-        F.add(state, u)
-        state.value = value
-
-    Assign the queried value before using the updated state again. States
-    belong to the function that created them and store float64 scalar values.
-
-    Unlike SequentialLatticeFunction's single current state, explicit states
-    allow algorithms to maintain several sets independently (e.g. the lower
-    and upper sets in double greedy), without copying the objective itself.
-
-    Default queries build temporary sets and call eval_single. Override
-    eval_add/eval_remove to evaluate directly from the current state, and
-    eval_state and add/remove to initialize and maintain any objective cache.
+    Override add_marginal/remove_marginal for a more efficient implentation,
+    and init_state and add/remove to initialize and maintain any objective cache.
     _eval_chain and _eval_singletons_removal_marginals use these methods;
-    subclasses can retain vectorized implementations by overriding them.
+    subclasses can also override them for a more efficient implentation.
     """
 
-    def eval_state(self, S: tuple[Tensor, Tensor]) -> tuple[SetFunctionState, int]:
-        """Evaluate S and retain it directly in the returned state, without copying.
+    def init_state(self, S: tuple[Tensor, Tensor]) -> tuple[SetFunctionState, int]:
+        """Return (state, flops), retaining S without copying.
 
+        Evaluate F(S) once to initialize state.value. Override to initialize caches.
         Callers must not mutate S's tensors while the state is in use.
         """
         value, flops = self.eval_single(S)
@@ -463,27 +446,31 @@ class SequentialSetFunction(SetFunction):
         assert match.any(), "u must belong to S"
         return rows[~match], cols[~match]
 
-    def eval_add(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
-        """Evaluate F(S U {u}) without changing state; u must not belong to S."""
-        return self.eval_single(self._add_to_set(state.S, u))
+    def add_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
+        """Return (F(S U {u}) - F(S), flops) without changing state; u must not be in S."""
+        value, flops = self.eval_single(self._add_to_set(state.S, u))
+        return value - state.value, flops
 
-    def eval_remove(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
-        """Evaluate F(S minus {u}) without changing state; u must belong to S."""
-        return self.eval_single(self._remove_from_set(state.S, u))
+    def remove_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
+        r"""Return (F(S \ {u}) - F(S), flops) without changing state; u must be in S."""
+        value, flops = self.eval_single(self._remove_from_set(state.S, u))
+        return value - state.value, flops
 
-    def add(self, state: SetFunctionState, u: tuple[int, int]) -> None:
-        """Add u to state.S without evaluation; caller must then set state.value.
+    def add(self, state: SetFunctionState, u: tuple[int, int], marginal: Tensor) -> None:
+        """Add u and update state.value using the supplied marginal value (computed with add_marginal).
 
         u must not belong to S. Subclasses with caches must update them here.
         """
         state.S = self._add_to_set(state.S, u)
+        state.value = state.value + marginal
 
-    def remove(self, state: SetFunctionState, u: tuple[int, int]) -> None:
-        """Remove u from state.S without evaluation; caller must then set state.value.
+    def remove(self, state: SetFunctionState, u: tuple[int, int], marginal: Tensor) -> None:
+        """Remove u and update state.value using the supplied marginal value (computed with remove_marginal).
 
         u must belong to S. Subclasses with caches must update them here.
         """
         state.S = self._remove_from_set(state.S, u)
+        state.value = state.value + marginal
 
     def _eval_chain(self, order: tuple[Tensor, Tensor]) -> tuple[Tensor, int, None]:
         """Evaluate a chain by accepting each incremental addition."""
@@ -493,26 +480,26 @@ class SequentialSetFunction(SetFunction):
         if m == 0:
             return values, 0, None
 
-        state, flops = self.eval_state((rows[:1], cols[:1]))
+        first_set = rows[:1], cols[:1]
+        state, flops = self.init_state(first_set)
         values[0] = state.value
         for i in range(1, m):
             u = rows[i].item(), cols[i].item()
-            value, step_flops = self.eval_add(state, u)
-            self.add(state, u)
-            state.value = value
-            values[i] = value
+            marginal, step_flops = self.add_marginal(state, u)
+            self.add(state, u, marginal)
+            values[i] = state.value
             flops += step_flops
         return values, flops, None
 
     def _eval_singletons_removal_marginals(self) -> tuple[Tensor, int]:
-        """Query removals independently from a state anchored at the full set."""
+        r"""Return F(U) - F(U \ {u}), the negative of each remove_marginal."""
         indices = torch.arange(self.n * self.b, device=self.device)
-        full, flops = self.eval_state((indices // self.b, indices % self.b))
+        full, flops = self.init_state((indices // self.b, indices % self.b))
         marginals = torch.empty((self.n, self.b), dtype=torch.float64, device=self.device)
         for row in range(self.n):
             for col in range(self.b):
-                value, step_flops = self.eval_remove(full, (row, col))
-                marginals[row, col] = full.value - value
+                marginal, step_flops = self.remove_marginal(full, (row, col))
+                marginals[row, col] = -marginal
                 flops += step_flops
         return marginals, flops
 

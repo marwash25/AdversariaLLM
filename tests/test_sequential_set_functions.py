@@ -15,8 +15,9 @@ from llm_quick_check.attacks.submodular_utils import (
 class SequentialQuadratic(SequentialSetFunction):
     """Exercise the default full-evaluation implementation."""
 
-    def __init__(self):
+    def __init__(self, offset=0.):
         super().__init__(2, 2, torch.device("cpu"))
+        self.offset = offset
         self.fn = QuadraticSetFn(torch.tensor([
             [2., -1., 0.5, 2.],
             [-1., 4., -2., 1.],
@@ -26,68 +27,74 @@ class SequentialQuadratic(SequentialSetFunction):
 
     def _eval_batch(self, sets):
         values, _ = self.fn.eval_batch(sets)
-        return values, 11 * len(sets)
+        return values + self.offset, 11 * len(sets)
 
 
 class CachedQuadratic(SequentialQuadratic):
     """Exercise subclass caches using Q @ 1_S for incremental evaluation."""
 
-    def eval_state(self, S):
-        state, flops = super().eval_state(S)
+    def init_state(self, S):
+        state, flops = super().init_state(S)
         idx = state.S[0] * self.b + state.S[1]
         cache = self.fn.Q[:, idx].sum(dim=1)
-        return SetFunctionState(state.S, state.value, cache), flops
+        # Distinct test cost verifies that initialization work is counted.
+        return SetFunctionState(state.S, state.value, cache), flops + 7
 
     def _eval_move(self, state, u, sign):
         row, col = u
         idx = row * self.b + col
-        value = state.value + sign * state.cache[idx] + 0.5 * self.fn.Q[idx, idx]
-        return value, 3
+        marginal = sign * state.cache[idx] + 0.5 * self.fn.Q[idx, idx]
+        return marginal, 3
 
-    def eval_add(self, state, u):
+    def add_marginal(self, state, u):
         return self._eval_move(state, u, 1)
 
-    def eval_remove(self, state, u):
+    def remove_marginal(self, state, u):
         return self._eval_move(state, u, -1)
 
-    def add(self, state, u):
-        super().add(state, u)
+    def add(self, state, u, marginal):
+        super().add(state, u, marginal)
         state.cache += self.fn.Q[:, u[0] * self.b + u[1]]
 
-    def remove(self, state, u):
-        super().remove(state, u)
+    def remove(self, state, u, marginal):
+        super().remove(state, u, marginal)
         state.cache -= self.fn.Q[:, u[0] * self.b + u[1]]
 
 
 @pytest.mark.parametrize("cls", [SequentialQuadratic, CachedQuadratic])
-def test_queries_do_not_mutate_states_and_acceptance_does_not_evaluate(cls):
-    fn = cls()
+@pytest.mark.parametrize("offset", [0., 13.25])
+def test_queries_do_not_mutate_states_and_acceptance_does_not_evaluate(cls, offset):
+    fn = cls(offset)
     empty = (torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.long))
     full = (torch.tensor([0, 0, 1, 1]), torch.tensor([0, 1, 0, 1]))
-    lower, flops = fn.eval_state(empty)
-    upper, _ = fn.eval_state(full)
-    assert flops == 11
-    original_upper = upper.value.clone()
+    with patch.object(fn, "_eval_batch", wraps=fn._eval_batch) as evaluate:
+        lower, flops = fn.init_state(empty)
+        upper, _ = fn.init_state(full)
+    assert evaluate.call_count == 2
+    assert flops == (18 if cls is CachedQuadratic else 11)
+    lower_value = lower.value.clone()
+    upper_value = upper.value.clone()
     original_cache = upper.cache.clone() if upper.cache is not None else None
 
     # Queries must not initialize candidate states or caches.
-    with patch.object(fn, "eval_state", side_effect=AssertionError("query created a state")):
-        added, add_flops = fn.eval_add(lower, (1, 0))
-        removed, remove_flops = fn.eval_remove(upper, (1, 0))
-        alternative, _ = fn.eval_remove(upper, (0, 1))
+    with patch.object(fn, "init_state", side_effect=AssertionError("query created a state")):
+        added, add_flops = fn.add_marginal(lower, (1, 0))
+        removed, remove_flops = fn.remove_marginal(upper, (1, 0))
+        alternative, _ = fn.remove_marginal(upper, (0, 1))
 
     assert add_flops == remove_flops == (3 if cls is CachedQuadratic else 11)
-    for value, S in [
-        (added, (torch.tensor([1]), torch.tensor([0]))),
-        (removed, (torch.tensor([0, 0, 1]), torch.tensor([0, 1, 1]))),
-        (alternative, (torch.tensor([0, 1, 1]), torch.tensor([0, 0, 1]))),
+    for marginal, previous_value, S in [
+        (added, lower_value, (torch.tensor([1]), torch.tensor([0]))),
+        (removed, upper_value, (torch.tensor([0, 0, 1]), torch.tensor([0, 1, 1]))),
+        (alternative, upper_value, (torch.tensor([0, 1, 1]), torch.tensor([0, 0, 1]))),
     ]:
         expected, _ = fn.eval_single(S)
-        torch.testing.assert_close(value, expected)
-        assert value.dtype == torch.float64 and value.ndim == 0
-    assert lower.S[0].numel() == 0 and lower.value == 0
+        torch.testing.assert_close(marginal, expected - previous_value)
+        assert marginal.dtype == torch.float64 and marginal.ndim == 0
+    torch.testing.assert_close(lower.value, lower_value)
+    torch.testing.assert_close(upper.value, upper_value)
+    assert lower.S[0].numel() == 0
     assert upper.S[0].numel() == 4
-    torch.testing.assert_close(upper.value, original_upper)
     if original_cache is not None:
         torch.testing.assert_close(upper.cache, original_cache)
         torch.testing.assert_close(lower.cache, torch.zeros_like(lower.cache))
@@ -97,32 +104,36 @@ def test_queries_do_not_mutate_states_and_acceptance_does_not_evaluate(cls):
     assert upper.S is full
     torch.testing.assert_close(upper.S[0], torch.tensor([0, 0, 1, 1]))
 
-    # Accept the addition only, without evaluating or implicitly changing value.
+    # Accept a negative addition marginal without reevaluating the objective.
+    assert added < 0
     with patch.object(fn, "_eval_batch", side_effect=AssertionError("update evaluated the function")):
-        assert fn.add(lower, (1, 0)) is None
-    assert lower.value == 0
-    lower.value = added
+        assert fn.add(lower, (1, 0), added) is None
+    expected, _ = fn.eval_single(lower.S)
+    torch.testing.assert_close(lower.value, expected)
+    torch.testing.assert_close(lower.value, lower_value + added)
+    torch.testing.assert_close(upper.value, upper_value)
     assert upper.S is full
     if original_cache is not None:
         torch.testing.assert_close(upper.cache, original_cache)
 
-    # Exercise a later accepted removal, using the value already queried.
-    value, _ = fn.eval_remove(lower, (1, 0))
+    # Exercise a later accepted removal, using the marginal already queried.
+    marginal, _ = fn.remove_marginal(lower, (1, 0))
+    torch.testing.assert_close(marginal, -added)
     with patch.object(fn, "_eval_batch", side_effect=AssertionError("update evaluated the function")):
-        assert fn.remove(lower, (1, 0)) is None
-    torch.testing.assert_close(lower.value, added)
-    lower.value = value
-    assert lower.S[0].numel() == 0 and lower.value == 0
+        assert fn.remove(lower, (1, 0), marginal) is None
+    assert lower.S[0].numel() == 0 and lower.value == offset
     if lower.cache is not None:
         torch.testing.assert_close(lower.cache, torch.zeros_like(lower.cache))
     torch.testing.assert_close(full[0], torch.tensor([0, 0, 1, 1]))
 
 
 @pytest.mark.parametrize("cls", [SequentialQuadratic, CachedQuadratic])
-def test_chain_and_removal_marginals_match_direct_evaluation(cls):
-    fn = cls()
+@pytest.mark.parametrize("offset", [0., 13.25])
+def test_chain_and_removal_marginals_match_direct_evaluation(cls, offset):
+    fn = cls(offset)
     order = torch.tensor([1, 0, 1, 0]), torch.tensor([0, 1, 1, 0])
     step_flops = 3 if cls is CachedQuadratic else 11
+    init_flops = 18 if cls is CachedQuadratic else 11
     for length in [0, 1, 3, 4]:
         partial_order = order[0][:length], order[1][:length]
         values, flops, auxiliary = fn.eval_chain(partial_order)
@@ -130,13 +141,20 @@ def test_chain_and_removal_marginals_match_direct_evaluation(cls):
             (order[0][:i], order[1][:i]) for i in range(1, length + 1)
         ])
         torch.testing.assert_close(values, expected)
-        assert flops == (11 + (length - 1) * step_flops if length else 0)
+        assert flops == (init_flops + (length - 1) * step_flops if length else 0)
         assert auxiliary is None
 
     marginals, flops = fn.get_singleton_removal_marginals()
     expected, _ = fn.fn.get_singleton_removal_marginals()
     torch.testing.assert_close(marginals, expected)
-    assert flops == 11 + 4 * step_flops
+    assert flops == init_flops + 4 * step_flops
+    # The public singleton-removal convention remains old value minus new value.
+    full = torch.tensor([0, 0, 1, 1]), torch.tensor([0, 1, 0, 1])
+    state, _ = fn.init_state(full)
+    for row in range(fn.n):
+        for col in range(fn.b):
+            marginal, _ = fn.remove_marginal(state, (row, col))
+            torch.testing.assert_close(marginals[row, col], -marginal)
     cached, flops = fn.get_singleton_removal_marginals()
     assert cached is marginals and flops == 0
 
@@ -144,8 +162,9 @@ def test_chain_and_removal_marginals_match_direct_evaluation(cls):
 @pytest.mark.parametrize("query", [False, True])
 def test_default_queries_and_updates_reject_invalid_membership(query):
     fn = SequentialQuadratic()
-    state, _ = fn.eval_state((torch.tensor([0]), torch.tensor([1])))
+    state, _ = fn.init_state((torch.tensor([0]), torch.tensor([1])))
+    marginal_args = () if query else (torch.tensor(0., dtype=torch.float64),)
     with pytest.raises(AssertionError, match="must not belong"):
-        (fn.eval_add if query else fn.add)(state, (0, 1))
+        (fn.add_marginal if query else fn.add)(state, (0, 1), *marginal_args)
     with pytest.raises(AssertionError, match="must belong"):
-        (fn.eval_remove if query else fn.remove)(state, (1, 0))
+        (fn.remove_marginal if query else fn.remove)(state, (1, 0), *marginal_args)
