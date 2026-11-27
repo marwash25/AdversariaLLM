@@ -246,8 +246,12 @@ class LatticeFunction(ABC):
 
 
 
+# TODO: add vectorized chain, singletons and neighbors evaluations for lattice function instances 
+# (as done in setfn_instances.py for chains and singletons evaluations). These can be more efficient 
+# than current sequential implementations of SequentialLatticeFunction.
+# Keep SequentialLatticeFunction class if we add submodular maximization algorithms, otherwise remove it.
 class SequentialLatticeFunction(LatticeFunction):
-    """Base class for lattice functions F: V^n -> R with incremental add / remove along one coordinate from current state.
+    """Base class for sequential lattice functions F: V^n -> R with incremental add / remove along one coordinate from current state.
 
     Overrides _eval_chain, _eval_neighbors, and _eval_singletons_removal_marginals to use add and remove methods.
     Default add and remove methods are provided.

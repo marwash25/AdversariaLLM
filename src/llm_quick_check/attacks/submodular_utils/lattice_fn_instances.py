@@ -7,9 +7,6 @@ from torch import Tensor
 import logging
 from .lattice_functions import LatticeFunction, SequentialLatticeFunction, LinearCombinationLatticeFn, make_zero_lattice_fn
 
-# TODO: add vectorized chain, singletons and neighbors evaluations (as done in setfn_instances.py for chains and singletons evaluations),
-# These can be more efficient than current sequential implementations of SequentialLatticeFunction.
-# Keep SequentialLatticeFunction class if we add submodular maximization algorithms, otherwise remove it.
 
 # TODO: add a separate SquaredSumLatticeFn class to handle the constant matrix case
 # as done for SquaredCardinalitySetFn, since it's anyway handled separately in every 
