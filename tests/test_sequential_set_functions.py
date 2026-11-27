@@ -6,10 +6,13 @@ import pytest
 import torch
 
 from llm_quick_check.attacks.submodular_utils import (
+    ModularSetFn,
     QuadraticSetFn,
     SequentialSetFunction,
     SetFunctionState,
+    ZeroSetFn,
 )
+from llm_quick_check.attacks.submodular_utils.set_fn_instances import SquaredCardinalitySetFn
 
 
 class SequentialQuadratic(SequentialSetFunction):
@@ -168,3 +171,71 @@ def test_default_queries_and_updates_reject_invalid_membership(query):
         (fn.add_marginal if query else fn.add)(state, (0, 1), *marginal_args)
     with pytest.raises(AssertionError, match="must belong"):
         (fn.remove_marginal if query else fn.remove)(state, (1, 0), *marginal_args)
+
+
+@pytest.mark.parametrize("kind", ["zero", "modular", "quadratic", "squared_positive", "squared_negative"])
+@pytest.mark.parametrize("shape", [(1, 1), (2, 2)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_instances_incremental_moves_match_all_subset_differences(kind, shape, dtype):
+    n, b = shape
+    size = n * b
+    generator = torch.Generator().manual_seed(42)
+    if kind == "zero":
+        fn = ZeroSetFn(n, b, torch.device("cpu"))
+    elif kind == "modular":
+        fn = ModularSetFn(torch.randn(n, b, dtype=dtype, generator=generator))
+    elif kind == "quadratic":
+        A = torch.randn(size, size, dtype=dtype, generator=generator)
+        fn = QuadraticSetFn(A + A.T, n, b)
+    else:
+        alpha = 1.5 if kind == "squared_positive" else -1.5
+        fn = SquaredCardinalitySetFn(torch.tensor(alpha, dtype=dtype), n, b)
+    assert isinstance(fn, SequentialSetFunction)
+
+    indicators = ((torch.arange(1 << size)[:, None] >> torch.arange(size)) & 1).bool()
+    sets = [mask.reshape(n, b).nonzero(as_tuple=True) for mask in indicators]
+    values, _ = fn.eval_batch(sets)
+    for mask, S in enumerate(sets):
+        state, _ = fn.init_state(S)
+        assert state.cache is None
+        for idx in range(size):
+            u = divmod(idx, b)
+            removing = bool(mask & (1 << idx))
+            query = fn.remove_marginal if removing else fn.add_marginal
+            update = fn.remove if removing else fn.add
+            reverse_query = fn.add_marginal if removing else fn.remove_marginal
+            reverse_update = fn.add if removing else fn.remove
+            target = mask ^ (1 << idx)
+            previous_S = state.S
+            previous_value = state.value.clone()
+
+            with patch.object(fn, "_eval_batch", side_effect=AssertionError("unexpected reevaluation")):
+                # Specialized queries need neither candidate sets nor objective evaluations.
+                with patch.object(fn, "_add_to_set", side_effect=AssertionError("query built a set")), \
+                     patch.object(fn, "_remove_from_set", side_effect=AssertionError("query built a set")):
+                    marginal, flops = query(state, u)
+                assert flops == 0 and marginal.dtype == torch.float64 and marginal.ndim == 0
+                torch.testing.assert_close(marginal, values[target] - values[mask])
+                assert state.S is previous_S
+                torch.testing.assert_close(state.value, previous_value)
+
+                assert update(state, u, marginal) is None
+                torch.testing.assert_close(state.value, values[target])
+                actual_mask = torch.zeros((n, b), dtype=torch.bool)
+                actual_mask[state.S] = True
+                torch.testing.assert_close(actual_mask.flatten(), indicators[target])
+
+                reverse, _ = reverse_query(state, u)
+                torch.testing.assert_close(reverse, -marginal)
+                reverse_update(state, u, reverse)
+                torch.testing.assert_close(state.value, values[mask])
+
+
+def test_quadratic_marginals_preserve_diagonal_when_interactions_cancel():
+    large = 2. ** 54
+    Q = torch.tensor([[2., large, -large], [large, 0., 0.], [-large, 0., 0.]], dtype=torch.float64)
+    fn = QuadraticSetFn(Q, n=1, b=3)
+    partial, _ = fn.init_state((torch.tensor([0, 0]), torch.tensor([1, 2])))
+    full, _ = fn.init_state((torch.tensor([0, 0, 0]), torch.tensor([0, 1, 2])))
+    assert fn.add_marginal(partial, (0, 0))[0].item() == 1.
+    assert fn.remove_marginal(full, (0, 0))[0].item() == -1.

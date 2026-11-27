@@ -5,10 +5,10 @@ import logging
 import torch
 from torch import Tensor
 
-from .set_functions import LinearCombinationSetFn, SetFunction
+from .set_functions import LinearCombinationSetFn, SequentialSetFunction, SetFunction, SetFunctionState
 
 
-class ZeroSetFn(SetFunction):
+class ZeroSetFn(SequentialSetFunction):
     """Identically zero set function F(S) = 0."""
 
     def __init__(self, n: int, b: int, device: torch.device):
@@ -19,6 +19,12 @@ class ZeroSetFn(SetFunction):
 
     def lovasz_L_bound(self) -> tuple[float, int]:
         return 0.0, 0
+
+    def add_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
+        return torch.zeros((), dtype=torch.float64, device=self.device), 0
+
+    def remove_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
+        return torch.zeros((), dtype=torch.float64, device=self.device), 0
 
     def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
         return torch.zeros(len(S_batch), dtype=torch.float64, device=self.device), 0
@@ -33,7 +39,7 @@ class ZeroSetFn(SetFunction):
         return self.get_singleton_vals()
 
 
-class ModularSetFn(SetFunction):
+class ModularSetFn(SequentialSetFunction):
     """Modular set function F(S) = sum_{(i, j) in S} W[i, j] for a weight matrix W of shape (n, b)."""
 
     def __init__(self, W: Tensor):
@@ -51,6 +57,12 @@ class ModularSetFn(SetFunction):
             self._lovasz_L_bound = torch.linalg.vector_norm(self.W).item()
         return self._lovasz_L_bound, 0
 
+    def add_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
+        return self.W[u], 0
+
+    def remove_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
+        return -self.W[u], 0
+
     def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
         Fvalues = torch.stack([self.W[rows, cols].sum() for rows, cols in S_batch])
         return Fvalues, 0
@@ -66,7 +78,7 @@ class ModularSetFn(SetFunction):
         return self.W, 0
 
 
-class QuadraticSetFn(SetFunction):
+class QuadraticSetFn(SequentialSetFunction):
     """Quadratic set function F(S) = 0.5 * 1_S^T Q 1_S, with symmetric Q.
 
     Q has shape (n*b, n*b), with (i, j) represented by flat index i*b + j.
@@ -114,6 +126,20 @@ class QuadraticSetFn(SetFunction):
             self._lovasz_L_bound = L
         return self._lovasz_L_bound, flops
 
+    def add_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
+        # Compute F(S + u) - F(S) = Q[u, u]/2 + sum_{v in S} Q[u, v]
+        idx = u[0] * self.b + u[1]
+        flat_indices = state.S[0] * self.b + state.S[1]
+        return self.Q[idx, flat_indices].sum() + self._half_diag[idx], 0
+
+    def remove_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
+        # Compute F(S \ {u}) - F(S) = - Q[u, u]/2 - sum_{v in S \ {u}} Q[u, v].
+        idx = u[0] * self.b + u[1]
+        flat_indices = state.S[0] * self.b + state.S[1]
+        # Sum off-diagonal interactions first to preserve the diagonal term
+        # when large positive and negative interactions cancel.
+        return -(self.Q[idx, flat_indices[flat_indices != idx]].sum() + self._half_diag[idx]), 0
+
     def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
         flat_indices = [rows * self.b + cols for rows, cols in S_batch]
         return torch.stack([0.5 * self.Q[idx[:, None], idx[None, :]].sum() for idx in flat_indices]), 0
@@ -129,12 +155,12 @@ class QuadraticSetFn(SetFunction):
         return self._half_diag.reshape(self.n, self.b), 0
 
     def _eval_singletons_removal_marginals(self) -> tuple[Tensor, int]:
-        # F(U) - F(U \ {u}) = 0.5 Q[u, u] + sum_{v != u} Q[u, v].
+        # F(U) - F(U \ {u}) = Q[u, u]/2 + sum_{v != u} Q[u, v].
         marginals = (self._negative_row_sums + self._positive_row_sums) + self._half_diag
         return marginals.reshape(self.n, self.b), 0
 
 
-class SquaredCardinalitySetFn(SetFunction):
+class SquaredCardinalitySetFn(SequentialSetFunction):
     """Squared cardinality function F(S) = 0.5 * alpha * |S|^2."""
 
     def __init__(self, alpha: Tensor, n: int, b: int):
@@ -153,6 +179,12 @@ class SquaredCardinalitySetFn(SetFunction):
             m = self.n * self.b
             self._lovasz_L_bound = abs(self.alpha.item()) * sqrt(m * (4 * m * m - 1) / 12)
         return self._lovasz_L_bound, 0
+
+    def add_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
+        return self.alpha * (state.S[0].numel() + 0.5), 0
+
+    def remove_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
+        return -self.alpha * (state.S[0].numel() - 0.5), 0
 
     def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
         cardinalities = self.alpha.new_tensor([rows.numel() for rows, _ in S_batch])
