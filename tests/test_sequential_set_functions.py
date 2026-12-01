@@ -211,8 +211,8 @@ def test_instances_incremental_moves_match_all_subset_differences(kind, shape, d
 
             with patch.object(fn, "_eval_batch", side_effect=AssertionError("unexpected reevaluation")):
                 # Specialized queries need neither candidate sets nor objective evaluations.
-                with patch.object(fn, "_add_to_set", side_effect=AssertionError("query built a set")), \
-                     patch.object(fn, "_remove_from_set", side_effect=AssertionError("query built a set")):
+                with patch.object(fn, "add_to_set", side_effect=AssertionError("query built a set")), \
+                     patch.object(fn, "remove_from_set", side_effect=AssertionError("query built a set")):
                     marginal, flops = query(state, u)
                 assert flops == 0 and marginal.dtype == torch.float64 and marginal.ndim == 0
                 torch.testing.assert_close(marginal, values[target] - values[mask])

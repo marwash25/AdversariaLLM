@@ -64,6 +64,30 @@ class SetFunction(ABC):
         self._singleton_vals: Tensor | None = None
         self._singleton_rmv_vals: Tensor | None = None
 
+    @staticmethod
+    def add_to_set(S: tuple[Tensor, Tensor], u: tuple[int, int]) -> tuple[Tensor, Tensor]:
+        """Return new row/column tensors for S union {u}, without modifying S.
+
+        u must not belong to S.
+        """
+        rows, cols = S
+        row, col = u
+        assert not ((rows == row) & (cols == col)).any(), "u must not belong to S"
+        return (torch.cat((rows, rows.new_tensor([row]))),
+                torch.cat((cols, cols.new_tensor([col]))))
+
+    @staticmethod
+    def remove_from_set(S: tuple[Tensor, Tensor], u: tuple[int, int]) -> tuple[Tensor, Tensor]:
+        """Return new row/column tensors for S minus {u}, without modifying S.
+
+        u must belong to S.
+        """
+        rows, cols = S
+        row, col = u
+        match = (rows == row) & (cols == col)
+        assert match.any(), "u must belong to S"
+        return rows[~match], cols[~match]
+
     def eval_single(self, S: tuple[Tensor, Tensor]) -> tuple[Tensor, int]:
         """Evaluate F(S) for S = {(rows[j], cols[j]) for j in range(len(rows))}.
 
@@ -430,30 +454,14 @@ class SequentialSetFunction(SetFunction):
         value, flops = self.eval_single(S)
         return SetFunctionState(S, value), flops
 
-    @staticmethod
-    def _add_to_set(S: tuple[Tensor, Tensor], u: tuple[int, int]) -> tuple[Tensor, Tensor]:
-        rows, cols = S
-        row, col = u
-        assert not ((rows == row) & (cols == col)).any(), "u must not belong to S"
-        return (torch.cat((rows, rows.new_tensor([row]))),
-                torch.cat((cols, cols.new_tensor([col]))))
-
-    @staticmethod
-    def _remove_from_set(S: tuple[Tensor, Tensor], u: tuple[int, int]) -> tuple[Tensor, Tensor]:
-        rows, cols = S
-        row, col = u
-        match = (rows == row) & (cols == col)
-        assert match.any(), "u must belong to S"
-        return rows[~match], cols[~match]
-
     def add_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
         """Return (F(S U {u}) - F(S), flops) without changing state; u must not be in S."""
-        value, flops = self.eval_single(self._add_to_set(state.S, u))
+        value, flops = self.eval_single(self.add_to_set(state.S, u))
         return value - state.value, flops
 
     def remove_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
         r"""Return (F(S \ {u}) - F(S), flops) without changing state; u must be in S."""
-        value, flops = self.eval_single(self._remove_from_set(state.S, u))
+        value, flops = self.eval_single(self.remove_from_set(state.S, u))
         return value - state.value, flops
 
     def add(self, state: SetFunctionState, u: tuple[int, int], marginal: Tensor) -> None:
@@ -461,7 +469,7 @@ class SequentialSetFunction(SetFunction):
 
         u must not belong to S. Subclasses with caches must update them here.
         """
-        state.S = self._add_to_set(state.S, u)
+        state.S = self.add_to_set(state.S, u)
         state.value = state.value + marginal
 
     def remove(self, state: SetFunctionState, u: tuple[int, int], marginal: Tensor) -> None:
@@ -469,7 +477,7 @@ class SequentialSetFunction(SetFunction):
 
         u must belong to S. Subclasses with caches must update them here.
         """
-        state.S = self._remove_from_set(state.S, u)
+        state.S = self.remove_from_set(state.S, u)
         state.value = state.value + marginal
 
     def _eval_chain(self, order: tuple[Tensor, Tensor]) -> tuple[Tensor, int, None]:
