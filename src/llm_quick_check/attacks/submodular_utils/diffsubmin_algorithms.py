@@ -17,6 +17,39 @@ from .set_fn_instances import ModularSetFn
 from .set_functions import LinearCombinationSetFn, SetFunction
 
 
+
+def make_lattice_filter(
+    filter_fn: Callable[[Tensor], list[int]] | None = None, filter_zero: bool = False
+) -> Callable[[Tensor], list[int]] | None:
+    """Build a filter_lattice callback with precomputed zero point eligibility.
+
+    Accept a single point of shape (n,) or a batch of shape (batch_size, n).
+    Treat a single point as a one-row batch, returning [0] if retained or [].
+    The underlying filter_fn always receives a batch.
+    
+    Apply filter_fn only to nonzero lattice points and map its retained indices
+    back to the input batch. Zero points are retained when filter_zero is False, 
+    without calling filter_fn on them. Return indices in ascending order. 
+    Return None when filter_fn is None; filter_zero requires a filter_fn.
+    """
+    if filter_fn is None:
+        assert not filter_zero, "filter_zero requires filter_fn"
+        return None
+
+    def filter_lattice(x: Tensor) -> list[int]:
+        if x.ndim == 1:
+            x = x.unsqueeze(0)
+        nonzero_rows_mask = x.any(dim=1)
+        nonzero_row_indices = nonzero_rows_mask.nonzero().flatten()
+        retained = nonzero_row_indices.tolist()
+        if retained:
+            retained = [retained[i] for i in filter_fn(x[nonzero_row_indices])]
+        if not filter_zero:
+            retained += (~nonzero_rows_mask).nonzero().flatten().tolist()
+        return sorted(retained)
+
+    return filter_lattice
+
 def make_lattice_prefix_filter(
     filter_fn: Callable[[Tensor], list[int]] | None = None, filter_zero: bool = False
 ) -> Callable[[tuple[Tensor, Tensor], object | None], list[int]] | None:
@@ -321,7 +354,7 @@ def dca_dsm(
         L: Inner PGM step-size strategy: 'L_bound' uses F_set_upperbd.lovasz_L_bound(),
         'normalize' normalizes subgradients, and 'polyak' uses the Polyak step size.
         filter_fn: Optional callback returning retained lattice-point indices.
-        filter_zero: Whether to exclude the empty set from filtered rounding.
+        filter_zero: Whether to exclude zero from filtered rounding and neighbor search.
 
     Returns:
         discrete_obj_values: List of T floats, discrete objective values F(x^t) for each outer step t, where x^t
@@ -357,6 +390,7 @@ def dca_dsm(
     X = F_set.map.ints2binary(x_init)[0].to(dtype=torch.long)
     n, b = X.shape
     filter_prefixes = make_lattice_prefix_filter(filter_fn, filter_zero)
+    filter_neighbors = make_lattice_filter(filter_fn, filter_zero)
 
     discrete_obj_values = [0.0 for _ in range(num_outer_steps + 1)]
     inner_discrete_values: list[list[float]] = [[] for _ in range(num_outer_steps + 1)]
@@ -460,7 +494,7 @@ def dca_dsm(
 
         if prev_cont_value - continuous_obj_values[result_idx] <= outer_tol:
             F_best_neighbor, best_neighbor, F_best_neighbor_filtered, best_neighbor_filtered, flops_local_search = F_set.get_best_neighbors(
-                x_round, filter_fn
+                x_round, filter_neighbors
             )
             # include local search time and flops
             times[result_idx] = time.time() - time_start - (times[0] if iter == 0 else 0.0)
