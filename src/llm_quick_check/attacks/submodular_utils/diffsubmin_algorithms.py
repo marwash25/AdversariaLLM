@@ -19,15 +19,21 @@ from .set_functions import LinearCombinationSetFn, SetFunction
 
 def make_lattice_prefix_filter(
     filter_fn: Callable[[Tensor], list[int]] | None = None, filter_zero: bool = False
-) -> Callable[[tuple[Tensor, Tensor], object | None], list[int]]:
+) -> Callable[[tuple[Tensor, Tensor], object | None], list[int]] | None:
     """Build a filter_prefixes callback using the cached lattice chain.
 
-    filter_fn returns retained nonempty chain-row indices. The callback returns
-    a list of ascending prefix indices, shifted by one, with zero prepended if allowed.
+    filter_fn returns retained nonempty chain-row indices. 
+    Return a list of ascending prefix indices, shifted by one, with zero 
+    prepended if filter_zero is False. 
+    Return None when filter_fn is None; filter_zero requires a filter_fn.
     """
+    if filter_fn is None:
+        assert not filter_zero, "filter_zero requires filter_fn"
+        return None
+
     def filter_prefixes(order: tuple[Tensor, Tensor], auxiliary_input: object | None) -> list[int]:
         x_chain = auxiliary_input
-        retain_idx = range(len(x_chain)) if filter_fn is None else filter_fn(x_chain)
+        retain_idx = filter_fn(x_chain)
         return ([] if filter_zero else [0]) + [i + 1 for i in sorted(retain_idx)]
 
     return filter_prefixes
@@ -350,7 +356,7 @@ def dca_dsm(
     # map x_init to X in [0,1]^n x b
     X = F_set.map.ints2binary(x_init)[0].to(dtype=torch.long)
     n, b = X.shape
-    filter_prefixes = make_lattice_prefix_filter(filter_fn, filter_zero) if filter_fn is not None else None
+    filter_prefixes = make_lattice_prefix_filter(filter_fn, filter_zero)
 
     discrete_obj_values = [0.0 for _ in range(num_outer_steps + 1)]
     inner_discrete_values: list[list[float]] = [[] for _ in range(num_outer_steps + 1)]

@@ -17,6 +17,12 @@ from llm_quick_check.attacks.submodular_utils import (
 )
 
 
+def test_prefix_filter_without_callback():
+    assert make_lattice_prefix_filter() is None
+    with pytest.raises(AssertionError, match="filter_zero requires filter_fn"):
+        make_lattice_prefix_filter(None, filter_zero=True)
+
+
 def test_trimming_preserves_zero_marginals_and_updates_input():
     fn = ModularSetFn(torch.tensor([[-2., 0.], [3., -1.]], dtype=torch.float64))
     X_init = torch.full((2, 2), 0.4, dtype=torch.float64)

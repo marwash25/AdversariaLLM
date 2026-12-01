@@ -376,7 +376,7 @@ class DSMAttack(Attack):
 
         # reduce to set function
         F_set = EneSubmodularSetFnReduction(F, self.valid_vocab_size, n_optim_tokens, device)
-        filter_prefixes = make_lattice_prefix_filter(filter_fn, filter_zero) if filter_fn is not None else None
+        filter_prefixes = make_lattice_prefix_filter(filter_fn, filter_zero)
 
         # TODO: Standardize optimizer interface
         if self.config.optimizer == "pgm":
