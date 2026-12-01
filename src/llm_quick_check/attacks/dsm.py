@@ -494,10 +494,11 @@ class DSMAttack(Attack):
 
             setup_time = time.time() - t_start + time_cached_hessian_bd
             setup_flops = loss_0_flops + flops_F_singletons + flops_hessian_bd
+
             # run DCA with initial optim_ids as initial solution
+            # TODO: run DCA for more num_outer_steps if not converged and actual number of inner steps ran in total < num_outer_steps * num_inner_steps
             discrete_obj_values, discrete_obj_values_filtered, continuous_obj_values, discrete_sols_filtered, times, flops, \
             inner_discrete_values, inner_discrete_values_filtered, inner_continuous_values, inner_duality_gaps, inner_times, inner_flops = \
-            # TODO: run DCA for more num_outer_steps if not converged and actual number of inner steps ran in total < num_outer_steps * num_inner_steps
             dca_dsm(
                 F_set,
                 G_set,
