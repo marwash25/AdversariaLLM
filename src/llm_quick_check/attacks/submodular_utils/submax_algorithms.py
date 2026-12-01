@@ -74,9 +74,8 @@ def double_greedy(
     ground_set = (indices // F_set.b, indices % F_set.b)
     Y = ground_set
     X = (Y[0].new_empty(0), Y[1].new_empty(0))
-    values, step_flops = F_set.eval_batch([X, Y])
+    values, step_flops, auxiliary = F_set.eval_batch([X, Y])
     F_X, F_Y = values.tolist()
-    auxiliary = torch.empty((2, F_set.n), dtype=torch.long, device=F_set.device)
     filtering = filter_lattice is not None
     filtered_results = [None, None]
 
@@ -97,12 +96,6 @@ def double_greedy(
         """Update filtered results, then store this iteration."""
         sets = [X, Y]
         values = [F_X, F_Y]
-        # TODO: reuse these points when eval_batch exposes auxiliary output.
-        if changed is None:
-            auxiliary[:] = F_set.map.set2ints(sets)
-        else:
-            auxiliary[changed] = F_set.map.set2ints([sets[changed]])[0]
-
         selected = 0 if values[0] >= values[1] else 1
         obj_values[iteration] = values[selected]
         if filtering:
@@ -135,7 +128,9 @@ def double_greedy(
         time_start = time.time()
         added = F_set.add_to_set(X, u)
         removed = F_set.remove_from_set(Y, u)
-        candidate_values, step_flops = F_set.eval_batch([added, removed])
+        candidate_values, step_flops, candidate_auxiliary = F_set.eval_batch(
+            [added, removed]
+        )
         F_added, F_removed = candidate_values.tolist()
 
         a, b = F_added - F_X, F_removed - F_Y
@@ -152,6 +147,7 @@ def double_greedy(
         else:
             Y, F_Y = removed, F_removed
             changed = 1
+        auxiliary[changed] = candidate_auxiliary[changed]
         record_iteration(iteration, changed)
         pbar.set_postfix({
             "Obj value": obj_values[iteration],

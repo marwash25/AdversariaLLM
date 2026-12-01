@@ -98,13 +98,15 @@ class SetFunction(ABC):
             Fvalue: 0-dimensional tensor F(S).
             flops: flop count, int.
         """
-        Fvalues, flops = self.eval_batch([S])
+        Fvalues, flops, _ = self.eval_batch([S])
         return Fvalues[0], flops
 
-    def eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
+    def eval_batch(
+        self, S_batch: list[tuple[Tensor, Tensor]]
+    ) -> tuple[Tensor, int, object | None]:
         """Evaluate F on a batch of sets in [n] x [b].
 
-        An empty batch returns an empty tensor and zero flops without calling _eval_batch.
+        An empty batch returns an empty tensor, zero flops, and None without calling _eval_batch.
 
         Args:
             S_batch: List of batch_size (rows, cols) tuples of 1D long tensors.
@@ -113,25 +115,30 @@ class SetFunction(ABC):
         Returns:
             Fvalues: Tensor of shape (batch_size,) with Fvalues[i] = F(S^i).
             flops: flop count, int.
+            auxiliary_data: Subclass-defined auxiliary output, or None (default).
         """
         for S in S_batch:
             assert_valid_set(S, n=self.n, b=self.b, device=self.device)
         if not S_batch:
-            return torch.empty(0, dtype=torch.float64, device=self.device), 0
-
-        Fvalues, flops = self._eval_batch(S_batch)
+            return torch.empty(0, dtype=torch.float64, device=self.device), 0, None
+        Fvalues, flops, auxiliary_data = self._eval_batch(S_batch)
         assert Fvalues.dtype == torch.float64, "_eval_batch must return float64 values"
         assert Fvalues.shape == (len(S_batch),), "_eval_batch must return one scalar per set"
         assert Fvalues.device == self.device, "_eval_batch must return values on self.device"
-        return Fvalues, flops
+        return Fvalues, flops, auxiliary_data
 
     @abstractmethod
-    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
-        """Evaluate a nonempty batch of sets validated by eval_batch"""
+    def _eval_batch(
+        self, S_batch: list[tuple[Tensor, Tensor]]
+    ) -> tuple[Tensor, int, object | None]:
+        """Evaluate a validated, nonempty batch; return values, flops, and auxiliary data.
+
+        Functions without auxiliary data return None instead.
+        """
 
     def __call__(
         self, S: tuple[Tensor, Tensor] | list[tuple[Tensor, Tensor]]
-    ) -> tuple[Tensor, int]:
+    ) -> tuple[Tensor, int] | tuple[Tensor, int, object | None]:
         if isinstance(S, tuple):
             return self.eval_single(S)
         assert isinstance(S, list), "S must be a set tuple or a list of set tuples"
@@ -167,8 +174,7 @@ class SetFunction(ABC):
         if rows.numel() == 0:
             return torch.empty(0, dtype=torch.float64, device=self.device), 0, None
         S_batch = [(rows[:t + 1], cols[:t + 1]) for t in range(rows.numel())]
-        Fvalues, flops = self._eval_batch(S_batch)
-        return Fvalues, flops, None
+        return self._eval_batch(S_batch)
 
     def subgradient_lovasz_extension(
         self, X: Tensor, tie_breaker: Tensor | None = None
@@ -319,7 +325,7 @@ class SetFunction(ABC):
         flat_idx = torch.arange(self.n * self.b, device=self.device, dtype=torch.long)
         rows, cols = flat_idx // self.b, flat_idx % self.b
         S_batch = [(r.view(1), c.view(1)) for r, c in zip(rows, cols)]
-        singleton_vals, flops = self._eval_batch(S_batch)
+        singleton_vals, flops, _ = self._eval_batch(S_batch)
         return singleton_vals.reshape(self.n, self.b), flops
 
     def get_singleton_removal_marginals(self) -> tuple[Tensor, int]:
@@ -341,7 +347,7 @@ class SetFunction(ABC):
         S_batch = [(rows, cols)] + [
             (rows[flat_idx != u], cols[flat_idx != u]) for u in range(self.n * self.b)
         ]
-        values, flops = self._eval_batch(S_batch)
+        values, flops, _ = self._eval_batch(S_batch)
         return (values[0] - values[1:]).reshape(self.n, self.b), flops
 
     def lovasz_L_bound(self) -> tuple[float, int]:  # used in pgm and DCA
@@ -415,7 +421,7 @@ class SetFunction(ABC):
 
         rows_list = list(torch.stack([rows_v1, rows_v2], dim=1).unbind(0))
         cols_list = list(torch.stack([cols_v1, cols_v2], dim=1).unbind(0))
-        pair_vals, flops = self.eval_batch(list(zip(rows_list, cols_list)))
+        pair_vals, flops, _ = self.eval_batch(list(zip(rows_list, cols_list)))
         rows = torch.stack([rows_v1, rows_v2], dim=0)
         cols = torch.stack([cols_v1, cols_v2], dim=0)
         return pair_vals, rows, cols, flops
@@ -569,8 +575,11 @@ class LinearCombinationSetFn(LinearCombinationMixin[SetFunction], SetFunction):
             type(F.map) is type(self.map) and F.map.k == self.map.k for F in mapped
         ), "All set function reductions must use the same reduction map (same map class and k)"
 
-    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
-        return self._eval_linear_comb(lambda F: F._eval_batch(S_batch))
+    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int, object | None]:
+        """Evaluate components independently and retain the first auxiliary output."""
+        return self._eval_linear_comb_with_auxiliary(
+            lambda F, _: F._eval_batch(S_batch), share_auxiliary=False
+        )
 
     def lovasz_L_bound(self) -> tuple[float, int]:
         """Cache min(parent bound, sum_i |alpha_i| L_i), counting all evaluation flops.

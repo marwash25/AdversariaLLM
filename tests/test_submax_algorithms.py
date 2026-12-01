@@ -63,11 +63,13 @@ def test_matches_direct_double_greedy_reference(randomized, use_filter):
     assert X == Y
 
     with patch("torch.rand", side_effect=[torch.tensor(draw) for draw in draws]) as random, \
-         patch.object(fn, "eval_batch", wraps=fn.eval_batch) as evaluate:
+         patch.object(fn, "eval_batch", wraps=fn.eval_batch) as evaluate, \
+         patch.object(fn.map, "set2ints", wraps=fn.map.set2ints) as map_sets:
         result = double_greedy(
             fn, randomized, filter_lattice=(lambda point: [0]) if use_filter else None
         )
     assert evaluate.call_count == 5
+    assert map_sets.call_count == evaluate.call_count
     assert all(len(call.args[0]) == 2 for call in evaluate.call_args_list)
     values, filtered, sets, times, flops, points = result
     assert random.call_count == (4 if randomized else 0)

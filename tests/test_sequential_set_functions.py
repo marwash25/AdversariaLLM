@@ -29,8 +29,8 @@ class SequentialQuadratic(SequentialSetFunction):
         ], dtype=torch.float64), self.n, self.b)
 
     def _eval_batch(self, sets):
-        values, _ = self.fn.eval_batch(sets)
-        return values + self.offset, 11 * len(sets)
+        values, _, _ = self.fn.eval_batch(sets)
+        return values + self.offset, 11 * len(sets), None
 
 
 class CachedQuadratic(SequentialQuadratic):
@@ -140,7 +140,7 @@ def test_chain_and_removal_marginals_match_direct_evaluation(cls, offset):
     for length in [0, 1, 3, 4]:
         partial_order = order[0][:length], order[1][:length]
         values, flops, auxiliary = fn.eval_chain(partial_order)
-        expected, _ = fn.eval_batch([
+        expected, _, _ = fn.eval_batch([
             (order[0][:i], order[1][:i]) for i in range(1, length + 1)
         ])
         torch.testing.assert_close(values, expected)
@@ -194,7 +194,7 @@ def test_instances_incremental_moves_match_all_subset_differences(kind, shape, d
 
     indicators = ((torch.arange(1 << size)[:, None] >> torch.arange(size)) & 1).bool()
     sets = [mask.reshape(n, b).nonzero(as_tuple=True) for mask in indicators]
-    values, _ = fn.eval_batch(sets)
+    values, _, _ = fn.eval_batch(sets)
     for mask, S in enumerate(sets):
         state, _ = fn.init_state(S)
         assert state.cache is None

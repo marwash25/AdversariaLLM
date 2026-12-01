@@ -26,8 +26,8 @@ class ZeroSetFn(SequentialSetFunction):
     def remove_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
         return torch.zeros((), dtype=torch.float64, device=self.device), 0
 
-    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
-        return torch.zeros(len(S_batch), dtype=torch.float64, device=self.device), 0
+    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int, None]:
+        return torch.zeros(len(S_batch), dtype=torch.float64, device=self.device), 0, None
 
     def _eval_chain(self, order: tuple[Tensor, Tensor]) -> tuple[Tensor, int, None]:
         return torch.zeros(order[0].numel(), dtype=torch.float64, device=self.device), 0, None
@@ -63,9 +63,9 @@ class ModularSetFn(SequentialSetFunction):
     def remove_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
         return -self.W[u], 0
 
-    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
+    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int, None]:
         Fvalues = torch.stack([self.W[rows, cols].sum() for rows, cols in S_batch])
-        return Fvalues, 0
+        return Fvalues, 0, None
 
     def _eval_chain(self, order: tuple[Tensor, Tensor]) -> tuple[Tensor, int, None]:
         rows, cols = order
@@ -140,9 +140,9 @@ class QuadraticSetFn(SequentialSetFunction):
         # when large positive and negative interactions cancel.
         return -(self.Q[idx, flat_indices[flat_indices != idx]].sum() + self._half_diag[idx]), 0
 
-    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
+    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int, None]:
         flat_indices = [rows * self.b + cols for rows, cols in S_batch]
-        return torch.stack([0.5 * self.Q[idx[:, None], idx[None, :]].sum() for idx in flat_indices]), 0
+        return torch.stack([0.5 * self.Q[idx[:, None], idx[None, :]].sum() for idx in flat_indices]), 0, None
 
     def _eval_chain(self, order: tuple[Tensor, Tensor]) -> tuple[Tensor, int, None]:
         flat_order = order[0] * self.b + order[1]
@@ -186,9 +186,9 @@ class SquaredCardinalitySetFn(SequentialSetFunction):
     def remove_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
         return -self.alpha * (state.S[0].numel() - 0.5), 0
 
-    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
+    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int, None]:
         cardinalities = self.alpha.new_tensor([rows.numel() for rows, _ in S_batch])
-        return 0.5 * self.alpha * cardinalities.square(), 0
+        return 0.5 * self.alpha * cardinalities.square(), 0, None
 
     def _eval_chain(self, order: tuple[Tensor, Tensor]) -> tuple[Tensor, int, None]:
         cardinalities = torch.arange(
