@@ -42,8 +42,8 @@ def double_greedy(
     Only set function reductions are supported. 
     #TODO: add support for general set functions to use as inner solver with SupSub if we add it
     # otherwise replace 'auxiliary' with 'lattice_points' 
-    If F_set is nonnegative submodular, the last iteration X=Y achieves 1/3-approximation with 
-    deterministic variant and 1/2-approximation in expectation with randomized variant.
+    If F_set is submodular with F_set(emptyset) + F_set(U) >= 0, the last iteration X=Y achieves 
+    1/3-approximation with deterministic variant and 1/2-approximation in expectation with randomized variant.
     Submodularity also implies a+b>=0, so F_set(X) and F_set(Y) are nondecreasing (not true for non-sub)
 
     Args:
