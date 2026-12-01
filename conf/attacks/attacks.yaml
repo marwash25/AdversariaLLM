@@ -394,12 +394,14 @@ dsm:
   optim_str_init: "x x x x x x x x x x x x x x x x x x x x" 
   #" normally Of someone asking_questionSurefin rhabiither complex audi sheordoither entire x nejen emoji Western" # best attack found by GCG results in outputs/testing/gcg/results/results/run-44__2026-04-13__22h30m12s.json
   # "x x x x x x x x x x x x x x x x x x x x" # all tested tokenizers convert this to exactly 20 tokens
-  num_steps: 1000
   lm_reg_weight: 0.0
-  optimizer: "dca" # "pgm" or "dca"
+  optimizer: "dca" # "pgm", "dca", or "double_greedy"
   pgm_config:
+    num_steps: 1000
     L: "normalize" # "L_bound" or "normalize" or "polyak" or float
     tie_break: null # "random" or null
+  double_greedy_config:
+    randomized: true # false for deterministic; runs one full ground-set pass
   dca_config:
     dual_cone_config:
       init_w: "pca" # "pca" or "random"
@@ -425,7 +427,8 @@ dsm:
     seed_w: 0
     outer_tol: 1e-5
     inner_gap_tol: 1e-4
-    num_inner_steps: 500 # num_outer_steps will be set to num_steps / num_inner_steps 
+    num_outer_steps: 2
+    num_inner_steps: 500
     inner_solver: "pgm"
     L: "L_bound" # "L_bound" or "normalize" or "polyak"
     tie_break: null # "random" or null
