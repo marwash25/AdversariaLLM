@@ -296,7 +296,7 @@ class DSMAttack(Attack):
                 self._sorted_embedding_projections = _sorted_valid_projections(model, self.valid_token_ids, self._embeddings_perm, self._embeddings_dual_cone_w)
         else:
             # TODO: test if PGM performs better with DCA's optimized embedding permutation.
-            # define identity embedding permutation for PGM, and DCA with hessian_upperbd <= 0 or set decomposition.
+            # define identity embedding permutation for PGM, double greedy, and DCA with hessian_upperbd <= 0 or set decomposition.
             self._embeddings_perm  = torch.arange(self.valid_vocab_size, device=model.device)
             self._embeddings_inv_perm = torch.arange(self.valid_vocab_size, device=model.device)
             self._sorted_embedding_projections = None
