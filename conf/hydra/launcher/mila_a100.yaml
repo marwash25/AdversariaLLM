@@ -12,8 +12,8 @@ signal_delay_s: 600
 max_num_timeout: 0
 additional_parameters: {}
 setup: []
-gres: gpu:a100l:4
-mem_gb: 248
-cpus_per_task: 16
-partition: short-unkillable #unkillable
+gres: gpu:a100l:1 #4 when using short-unkillable
+mem_gb: 32 # 248
+cpus_per_task: 4 # 16
+partition: unkillable #unkillable or short-unkillable 
 # array_parallelism: 24
