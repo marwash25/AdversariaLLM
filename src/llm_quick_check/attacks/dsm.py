@@ -525,25 +525,28 @@ class DSMAttack(Attack):
         times[0] += setup_time
         flops[0] += setup_flops
 
-        # Drop steps with no valid filtered solution
+        # Only generate for valid filtered solutions; retain every step's optimization results.
         valid_idx = [i for i in range(len(discrete_obj_values_filtered)) if isfinite(discrete_obj_values_filtered[i])]
-        if not valid_idx:
-            raise ValueError("Every optimization step has no valid filtered solution.")
         discrete_sols_filtered = discrete_sols_filtered[valid_idx]
-
-        best_sol_idx_filtered = min(range(len(valid_idx)), key=lambda i: discrete_obj_values_filtered[valid_idx[i]])
 
         # map back to original token ids and decode to strings
         optim_ids = self.valid_token_ids[self._embeddings_perm[discrete_sols_filtered]]
-        optim_strings = tokenizer.batch_decode(optim_ids.cpu())  # decode handles batching in v5.3+, keeping batch_decode to support older versions
+        optim_strings = tokenizer.batch_decode(optim_ids.cpu()) if valid_idx else []  # decode handles batching in v5.3+, keeping batch_decode to support older versions
         losses = [val + loss_0.item() for val in discrete_obj_values_filtered]
         unfiltered_losses = [val + loss_0.item() for val in discrete_obj_values]
         continuous_losses = [val + loss_0.item() if val is not None else None for val in continuous_obj_values]
 
-        logging.info(
-            f"Optimization loop completed. Best valid attack (step {valid_idx[best_sol_idx_filtered]}): {optim_strings[best_sol_idx_filtered][:80]!s}. "
-            f"Optimization time: {time.time() - t_start:.2f}s."
-        )
+        if valid_idx:
+            best_sol_idx_filtered = min(range(len(valid_idx)), key=lambda i: discrete_obj_values_filtered[valid_idx[i]])
+            logging.info(
+                f"Optimization loop completed. Best valid attack (step {valid_idx[best_sol_idx_filtered]}): {optim_strings[best_sol_idx_filtered][:80]!s}. "
+                f"Optimization time: {time.time() - t_start:.2f}s."
+            )
+        else:
+            logging.info(
+                f"Optimization loop completed with no valid filtered solution; skipping generation. "
+                f"Optimization time: {time.time() - t_start:.2f}s."
+            )
         # logging.info(f"Optimization loop completed. Best attack: {optim_strings[-1][:80]} with loss: {losses[-1]}." # for now we're not saving best loss
 
         # --- Generate Completions ---
@@ -583,7 +586,7 @@ class DSMAttack(Attack):
             top_k=self.config.generation_config.top_k,
             num_return_sequences=self.config.generation_config.num_return_sequences,
             initial_batch_size=len(optim_strings),  # change to size of the full dataset if we switch to batched optimization
-        )
+        ) if prompt_token_list else []
         t_end_gen = time.time()
         gen_time_total = t_end_gen - t_start_gen
         logging.info(
@@ -611,27 +614,32 @@ class DSMAttack(Attack):
                 )
 
         # --- Assemble Results ---
-        # model_completions, model_input, and model_input_tokens fields are aligned with optim_strings (only valid steps kept)
-        # other fields are looked up in full-length lists via valid_idx (those lists still include invalid steps)
+        completion_results = {
+            step: (completion, attack_conversation, prompt_tokens.tolist())
+            for step, completion, attack_conversation, prompt_tokens in zip(
+                valid_idx, completions, attack_conversations, prompt_token_list
+            )
+        }
 
         steps_results = []
-        for i in range(len(optim_strings)):
+        for i in range(len(losses)):
+            step_completions, model_input, model_input_tokens = completion_results.get(i, ([], None, None))
             step_result = DSMAttackStepResult(
-                step=valid_idx[i],
-                model_completions=completions[i],
-                time_taken=times[valid_idx[i]],
-                loss=losses[valid_idx[i]],
-                unfiltered_loss=unfiltered_losses[valid_idx[i]],
-                continuous_loss=continuous_losses[valid_idx[i]],
-                flops=flops[valid_idx[i]],
-                model_input=attack_conversations[i],
-                model_input_tokens=prompt_token_list[i].tolist(),
-                inner_discrete_values=inner_discrete_values[valid_idx[i]] if self.config.optimizer == "dca" else None,
-                inner_discrete_values_filtered=inner_discrete_values_filtered[valid_idx[i]] if self.config.optimizer == "dca" else None,
-                inner_continuous_values=inner_continuous_values[valid_idx[i]] if self.config.optimizer == "dca" else None,
-                duality_gaps=inner_duality_gaps[valid_idx[i]] if self.config.optimizer == "dca" else duality_gaps[valid_idx[i]],
-                inner_times=inner_times[valid_idx[i]] if self.config.optimizer == "dca" else None,
-                inner_flops=inner_flops[valid_idx[i]] if self.config.optimizer == "dca" else None,
+                step=i,
+                model_completions=step_completions,
+                time_taken=times[i],
+                loss=losses[i],
+                unfiltered_loss=unfiltered_losses[i],
+                continuous_loss=continuous_losses[i],
+                flops=flops[i],
+                model_input=model_input,
+                model_input_tokens=model_input_tokens,
+                inner_discrete_values=inner_discrete_values[i] if self.config.optimizer == "dca" else None,
+                inner_discrete_values_filtered=inner_discrete_values_filtered[i] if self.config.optimizer == "dca" else None,
+                inner_continuous_values=inner_continuous_values[i] if self.config.optimizer == "dca" else None,
+                duality_gaps=inner_duality_gaps[i] if self.config.optimizer == "dca" else duality_gaps[i],
+                inner_times=inner_times[i] if self.config.optimizer == "dca" else None,
+                inner_flops=inner_flops[i] if self.config.optimizer == "dca" else None,
             )
             steps_results.append(step_result)
 
