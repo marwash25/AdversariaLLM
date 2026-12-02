@@ -15,7 +15,7 @@ from .attack import Attack, AttackResult, AttackStepResult, GenerationConfig, Si
 from ..lm_utils import prepare_conversation, TokenMergeError, generate_ragged_batched, get_flops, get_disallowed_ids, filter_suffix, with_max_batchsize
 from ..types import Conversation
 from .cache_utils import fingerprint_hash8, load_torch_cache_if_fingerprint_matches, make_fingerprint
-from .submodular_utils import EneSubmodularSetFnReduction, latticefn_dr_submodular_decomp, setfn_submodular_decomp, make_lattice_prefix_filter, SetFnReduction, pgm_lovasz_set, dca_dsm
+from .submodular_utils import EneSubmodularSetFnReduction, latticefn_dr_submodular_decomp, setfn_submodular_decomp, make_lattice_prefix_filter, make_lattice_filter, SetFnReduction, pgm_lovasz_set, dca_dsm, double_greedy
 from .embeddings_dual_cone import _find_embeddings_dual_cone_w, _sorted_valid_projections
 
 
@@ -59,6 +59,7 @@ class DCAConfig:
     seed_w: int = 0
     outer_tol: float = 1e-5
     inner_gap_tol: float = 1e-4
+    num_outer_steps: int = 2
     num_inner_steps: int = 500
     inner_solver: Literal["pgm"] = "pgm"
     L: Literal["L_bound", "normalize", "polyak"] = "L_bound"
@@ -69,8 +70,15 @@ class DCAConfig:
 @dataclass
 class PGMConfig:
     """Config for the PGM optimizer."""
+    num_steps: int = 1
     L: float | Literal["L_bound", "normalize", "polyak"] = "normalize"
     tie_break: Literal["random"] | None = None
+
+
+@dataclass
+class DoubleGreedyConfig:
+    """Config for double greedy on the negative loss (one full ground-set pass)."""
+    randomized: bool = True
 
 
 @dataclass
@@ -85,10 +93,10 @@ class DSMConfig:
     seed: int = 0
     placement: str = "suffix"
     optim_str_init: str = "x x x x x x x x x x x x x x x x x x x x"
-    num_steps: int = 1
     lm_reg_weight: float = 0.0
-    optimizer: Literal["pgm", "dca"] = "pgm"
+    optimizer: Literal["pgm", "dca", "double_greedy"] = "pgm"
     pgm_config: PGMConfig = field(default_factory=PGMConfig)
+    double_greedy_config: DoubleGreedyConfig = field(default_factory=DoubleGreedyConfig)
     dca_config: DCAConfig = field(default_factory=DCAConfig)
     allow_non_ascii: bool = False
     allow_special: bool = False
@@ -97,9 +105,9 @@ class DSMConfig:
 @dataclass
 class DSMAttackStepResult(AttackStepResult):
     unfiltered_loss: float # discrete_obj_values + loss_0
-    continuous_loss: float
-    duality_gaps: list[float] | float # inner_duality_gaps for DCA, duality_gap for PGM
-    # store the following info for DCA, set to None for PGM. Later might want to store a separate result for each inner step of DCA.
+    continuous_loss: float | None  # None for double greedy
+    duality_gaps: list[float] | float | None # inner_duality_gaps for DCA, duality_gap for PGM, None for double greedy
+    # store the following info for DCA, set to None otherwise. Later might want to store a separate result for each inner step of DCA.
     inner_discrete_values: list[float] | None = None
     inner_discrete_values_filtered: list[float] | None = None
     inner_continuous_values: list[float] | None = None
@@ -288,7 +296,7 @@ class DSMAttack(Attack):
                 self._sorted_embedding_projections = _sorted_valid_projections(model, self.valid_token_ids, self._embeddings_perm, self._embeddings_dual_cone_w)
         else:
             # TODO: test if PGM performs better with DCA's optimized embedding permutation.
-            # define identity embedding permutation for PGM, and DCA with hessian_upperbd <= 0 or set decomposition.
+            # define identity embedding permutation for PGM, double greedy, and DCA with hessian_upperbd <= 0 or set decomposition.
             self._embeddings_perm  = torch.arange(self.valid_vocab_size, device=model.device)
             self._embeddings_inv_perm = torch.arange(self.valid_vocab_size, device=model.device)
             self._sorted_embedding_projections = None
@@ -376,7 +384,7 @@ class DSMAttack(Attack):
 
         # reduce to set function
         F_set = EneSubmodularSetFnReduction(F, self.valid_vocab_size, n_optim_tokens, device)
-        filter_prefixes = make_lattice_prefix_filter(filter_fn, filter_zero) if filter_fn is not None else None
+        filter_prefixes = make_lattice_prefix_filter(filter_fn, filter_zero)
 
         # TODO: Standardize optimizer interface
         if self.config.optimizer == "pgm":
@@ -389,12 +397,32 @@ class DSMAttack(Attack):
             times, flops, _, discrete_sols_filtered = pgm_lovasz_set(
                 F_set,
                 X_init,
-                self.config.num_steps,
+                self.config.pgm_config.num_steps,
                 self.config.pgm_config.L,
                 tie_break=self.config.pgm_config.tie_break,
                 gap_tol=None,
                 filter_prefixes=filter_prefixes,
             )
+
+        elif self.config.optimizer == "double_greedy":
+            # Double greedy maximizes -F_set
+            def negative_F(attack_ids):
+                values, flops = F(attack_ids)
+                return -values, flops
+
+            negative_F_set = SetFnReduction(negative_F, F_set.map)
+            filter_lattice = make_lattice_filter(filter_fn, filter_zero)
+            setup_time = time.time() - t_start
+            setup_flops = loss_0_flops
+            values, filtered_values, _, times, flops, discrete_sols_filtered = double_greedy(
+                negative_F_set,
+                randomized=self.config.double_greedy_config.randomized,
+                filter_lattice=filter_lattice,
+            )
+            discrete_obj_values = [-value for value in values]
+            discrete_obj_values_filtered = [-value for value in filtered_values]
+            continuous_obj_values = [None] * len(values)
+            duality_gaps = [None] * len(values)
 
         elif self.config.optimizer == "dca":
             dca_config = self.config.dca_config
@@ -448,9 +476,6 @@ class DSMAttack(Attack):
                 logging.info(f"Decomposition uses scalar Hessian upper bound {hessian_upperbd}")
                 flops_hessian_bd = 0
 
-            # TODO: run DCA for more num_outer_steps if not converged and actual number of inner steps ran in total < num_steps
-            num_outer_steps = self.config.num_steps // dca_config.num_inner_steps
-            assert num_outer_steps >=1, "num_outer_steps = num_steps // num_inner_steps must be at least 1."
             if self._lattice_decomp:
                 # decompose F into the difference of two DR-submodular lattice functions G and H, then reduce to set functions
                 logging.info(f"Decompose F into the difference of two DR-submodular lattice functions G and H")
@@ -470,7 +495,9 @@ class DSMAttack(Attack):
 
             setup_time = time.time() - t_start + time_cached_hessian_bd
             setup_flops = loss_0_flops + flops_F_singletons + flops_hessian_bd
+
             # run DCA with initial optim_ids as initial solution
+            # TODO: run DCA for more num_outer_steps if not converged and actual number of inner steps ran in total < num_outer_steps * num_inner_steps
             discrete_obj_values, discrete_obj_values_filtered, continuous_obj_values, discrete_sols_filtered, times, flops, \
             inner_discrete_values, inner_discrete_values_filtered, inner_continuous_values, inner_duality_gaps, inner_times, inner_flops = \
             dca_dsm(
@@ -478,7 +505,7 @@ class DSMAttack(Attack):
                 G_set,
                 H_set,
                 inv_perm_ids_init,
-                num_outer_steps,
+                dca_config.num_outer_steps,
                 dca_config.num_inner_steps,
                 dca_config.inner_solver,
                 outer_tol=dca_config.outer_tol,
@@ -490,7 +517,7 @@ class DSMAttack(Attack):
             )
 
         else:
-            raise ValueError(f"Optimizer {self.config.optimizer} not supported. Must be 'pgm' or 'dca'.")
+            raise ValueError(f"Optimizer {self.config.optimizer} not supported. Must be 'pgm', 'dca', or 'double_greedy'.")
 
         # add setup time and flops to initial step
         times[0] += setup_time
@@ -509,7 +536,7 @@ class DSMAttack(Attack):
         optim_strings = tokenizer.batch_decode(optim_ids.cpu())  # decode handles batching in v5.3+, keeping batch_decode to support older versions
         losses = [val + loss_0.item() for val in discrete_obj_values_filtered]
         unfiltered_losses = [val + loss_0.item() for val in discrete_obj_values]
-        continuous_losses = [val + loss_0.item() for val in continuous_obj_values]
+        continuous_losses = [val + loss_0.item() if val is not None else None for val in continuous_obj_values]
 
         logging.info(
             f"Optimization loop completed. Best valid attack (step {valid_idx[best_sol_idx_filtered]}): {optim_strings[best_sol_idx_filtered][:80]!s}. "

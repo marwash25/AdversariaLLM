@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from dataclasses import dataclass
 from math import inf
 import logging
 import torch
@@ -26,9 +27,6 @@ def assert_valid_set(S: tuple[Tensor, Tensor], *, n: int, b: int, device: torch.
     assert ((cols >= 0) & (cols < b)).all(), "cols must have values in {0, ..., b - 1}"
     assert (rows * b + cols).unique().numel() == rows.numel(), "(row, col) pairs must be unique"
 
-# TODO: add a SequentialSetFunction subclass if we add submodular maximization algorithms which repeatedly 
-# query add/remove. Submodular minimization algorithms only need chain and singletons evaluations
-# for which current SetFunction instances have simple vectorized implementations.
 class SetFunction(ABC):
     """Base class for set function F: 2^U -> R, U:= [n] x [b], with input sets represented by paired row and column indices.
 
@@ -66,6 +64,30 @@ class SetFunction(ABC):
         self._singleton_vals: Tensor | None = None
         self._singleton_rmv_vals: Tensor | None = None
 
+    @staticmethod
+    def add_to_set(S: tuple[Tensor, Tensor], u: tuple[int, int]) -> tuple[Tensor, Tensor]:
+        """Return new row/column tensors for S union {u}, without modifying S.
+
+        u must not belong to S.
+        """
+        rows, cols = S
+        row, col = u
+        assert not ((rows == row) & (cols == col)).any(), "u must not belong to S"
+        return (torch.cat((rows, rows.new_tensor([row]))),
+                torch.cat((cols, cols.new_tensor([col]))))
+
+    @staticmethod
+    def remove_from_set(S: tuple[Tensor, Tensor], u: tuple[int, int]) -> tuple[Tensor, Tensor]:
+        """Return new row/column tensors for S minus {u}, without modifying S.
+
+        u must belong to S.
+        """
+        rows, cols = S
+        row, col = u
+        match = (rows == row) & (cols == col)
+        assert match.any(), "u must belong to S"
+        return rows[~match], cols[~match]
+
     def eval_single(self, S: tuple[Tensor, Tensor]) -> tuple[Tensor, int]:
         """Evaluate F(S) for S = {(rows[j], cols[j]) for j in range(len(rows))}.
 
@@ -76,13 +98,15 @@ class SetFunction(ABC):
             Fvalue: 0-dimensional tensor F(S).
             flops: flop count, int.
         """
-        Fvalues, flops = self.eval_batch([S])
+        Fvalues, flops, _ = self.eval_batch([S])
         return Fvalues[0], flops
 
-    def eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
+    def eval_batch(
+        self, S_batch: list[tuple[Tensor, Tensor]]
+    ) -> tuple[Tensor, int, object | None]:
         """Evaluate F on a batch of sets in [n] x [b].
 
-        An empty batch returns an empty tensor and zero flops without calling _eval_batch.
+        An empty batch returns an empty tensor, zero flops, and None without calling _eval_batch.
 
         Args:
             S_batch: List of batch_size (rows, cols) tuples of 1D long tensors.
@@ -91,25 +115,30 @@ class SetFunction(ABC):
         Returns:
             Fvalues: Tensor of shape (batch_size,) with Fvalues[i] = F(S^i).
             flops: flop count, int.
+            auxiliary_data: Subclass-defined auxiliary output, or None (default).
         """
         for S in S_batch:
             assert_valid_set(S, n=self.n, b=self.b, device=self.device)
         if not S_batch:
-            return torch.empty(0, dtype=torch.float64, device=self.device), 0
-
-        Fvalues, flops = self._eval_batch(S_batch)
+            return torch.empty(0, dtype=torch.float64, device=self.device), 0, None
+        Fvalues, flops, auxiliary_data = self._eval_batch(S_batch)
         assert Fvalues.dtype == torch.float64, "_eval_batch must return float64 values"
         assert Fvalues.shape == (len(S_batch),), "_eval_batch must return one scalar per set"
         assert Fvalues.device == self.device, "_eval_batch must return values on self.device"
-        return Fvalues, flops
+        return Fvalues, flops, auxiliary_data
 
     @abstractmethod
-    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
-        """Evaluate a nonempty batch of sets validated by eval_batch"""
+    def _eval_batch(
+        self, S_batch: list[tuple[Tensor, Tensor]]
+    ) -> tuple[Tensor, int, object | None]:
+        """Evaluate a validated, nonempty batch; return values, flops, and auxiliary data.
+
+        Functions without auxiliary data return None instead.
+        """
 
     def __call__(
         self, S: tuple[Tensor, Tensor] | list[tuple[Tensor, Tensor]]
-    ) -> tuple[Tensor, int]:
+    ) -> tuple[Tensor, int] | tuple[Tensor, int, object | None]:
         if isinstance(S, tuple):
             return self.eval_single(S)
         assert isinstance(S, list), "S must be a set tuple or a list of set tuples"
@@ -145,8 +174,7 @@ class SetFunction(ABC):
         if rows.numel() == 0:
             return torch.empty(0, dtype=torch.float64, device=self.device), 0, None
         S_batch = [(rows[:t + 1], cols[:t + 1]) for t in range(rows.numel())]
-        Fvalues, flops = self._eval_batch(S_batch)
-        return Fvalues, flops, None
+        return self._eval_batch(S_batch)
 
     def subgradient_lovasz_extension(
         self, X: Tensor, tie_breaker: Tensor | None = None
@@ -297,7 +325,7 @@ class SetFunction(ABC):
         flat_idx = torch.arange(self.n * self.b, device=self.device, dtype=torch.long)
         rows, cols = flat_idx // self.b, flat_idx % self.b
         S_batch = [(r.view(1), c.view(1)) for r, c in zip(rows, cols)]
-        singleton_vals, flops = self._eval_batch(S_batch)
+        singleton_vals, flops, _ = self._eval_batch(S_batch)
         return singleton_vals.reshape(self.n, self.b), flops
 
     def get_singleton_removal_marginals(self) -> tuple[Tensor, int]:
@@ -319,7 +347,7 @@ class SetFunction(ABC):
         S_batch = [(rows, cols)] + [
             (rows[flat_idx != u], cols[flat_idx != u]) for u in range(self.n * self.b)
         ]
-        values, flops = self._eval_batch(S_batch)
+        values, flops, _ = self._eval_batch(S_batch)
         return (values[0] - values[1:]).reshape(self.n, self.b), flops
 
     def lovasz_L_bound(self) -> tuple[float, int]:  # used in pgm and DCA
@@ -393,13 +421,101 @@ class SetFunction(ABC):
 
         rows_list = list(torch.stack([rows_v1, rows_v2], dim=1).unbind(0))
         cols_list = list(torch.stack([cols_v1, cols_v2], dim=1).unbind(0))
-        pair_vals, flops = self.eval_batch(list(zip(rows_list, cols_list)))
+        pair_vals, flops, _ = self.eval_batch(list(zip(rows_list, cols_list)))
         rows = torch.stack([rows_v1, rows_v2], dim=0)
         cols = torch.stack([cols_v1, cols_v2], dim=0)
         return pair_vals, rows, cols, flops
 
     # TODO: if we refactor DCA to accept any set function, add eval_neighbors
     # and get_best_neighbors methods in this class, otherwise not needed
+
+
+@dataclass
+class SetFunctionState:
+    """State to use with SequentialSetFunction
+
+    Contains a mutable set, its function value, and optional subclass-specific cache.
+    """
+
+    S: tuple[Tensor, Tensor]
+    value: Tensor
+    cache: object | None = None
+
+
+class SequentialSetFunction(SetFunction):
+    """Base class for sequential set function F: 2^U -> R, U:= [n] x [b]
+
+    Override add_marginal/remove_marginal for a more efficient implentation,
+    and init_state and add/remove to initialize and maintain any objective cache.
+    _eval_chain and _eval_singletons_removal_marginals use these methods;
+    subclasses can also override them for a more efficient implentation.
+    """
+
+    def init_state(self, S: tuple[Tensor, Tensor]) -> tuple[SetFunctionState, int]:
+        """Return (state, flops), retaining S without copying.
+
+        Evaluate F(S) once to initialize state.value. Override to initialize caches.
+        Callers must not mutate S's tensors while the state is in use.
+        """
+        value, flops = self.eval_single(S)
+        return SetFunctionState(S, value), flops
+
+    def add_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
+        """Return (F(S U {u}) - F(S), flops) without changing state; u must not be in S."""
+        value, flops = self.eval_single(self.add_to_set(state.S, u))
+        return value - state.value, flops
+
+    def remove_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
+        r"""Return (F(S \ {u}) - F(S), flops) without changing state; u must be in S."""
+        value, flops = self.eval_single(self.remove_from_set(state.S, u))
+        return value - state.value, flops
+
+    def add(self, state: SetFunctionState, u: tuple[int, int], marginal: Tensor) -> None:
+        """Add u and update state.value using the supplied marginal value (computed with add_marginal).
+
+        u must not belong to S. Subclasses with caches must update them here.
+        """
+        state.S = self.add_to_set(state.S, u)
+        state.value = state.value + marginal
+
+    def remove(self, state: SetFunctionState, u: tuple[int, int], marginal: Tensor) -> None:
+        """Remove u and update state.value using the supplied marginal value (computed with remove_marginal).
+
+        u must belong to S. Subclasses with caches must update them here.
+        """
+        state.S = self.remove_from_set(state.S, u)
+        state.value = state.value + marginal
+
+    def _eval_chain(self, order: tuple[Tensor, Tensor]) -> tuple[Tensor, int, None]:
+        """Evaluate a chain by accepting each incremental addition."""
+        rows, cols = order
+        m = rows.numel()
+        values = torch.empty(m, dtype=torch.float64, device=self.device)
+        if m == 0:
+            return values, 0, None
+
+        first_set = rows[:1], cols[:1]
+        state, flops = self.init_state(first_set)
+        values[0] = state.value
+        for i in range(1, m):
+            u = rows[i].item(), cols[i].item()
+            marginal, step_flops = self.add_marginal(state, u)
+            self.add(state, u, marginal)
+            values[i] = state.value
+            flops += step_flops
+        return values, flops, None
+
+    def _eval_singletons_removal_marginals(self) -> tuple[Tensor, int]:
+        r"""Return F(U) - F(U \ {u}), the negative of each remove_marginal."""
+        indices = torch.arange(self.n * self.b, device=self.device)
+        full, flops = self.init_state((indices // self.b, indices % self.b))
+        marginals = torch.empty((self.n, self.b), dtype=torch.float64, device=self.device)
+        for row in range(self.n):
+            for col in range(self.b):
+                marginal, step_flops = self.remove_marginal(full, (row, col))
+                marginals[row, col] = -marginal
+                flops += step_flops
+        return marginals, flops
 
 
 class LinearCombinationSetFn(LinearCombinationMixin[SetFunction], SetFunction):
@@ -459,8 +575,11 @@ class LinearCombinationSetFn(LinearCombinationMixin[SetFunction], SetFunction):
             type(F.map) is type(self.map) and F.map.k == self.map.k for F in mapped
         ), "All set function reductions must use the same reduction map (same map class and k)"
 
-    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
-        return self._eval_linear_comb(lambda F: F._eval_batch(S_batch))
+    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int, object | None]:
+        """Evaluate components independently and retain the first auxiliary output."""
+        return self._eval_linear_comb_with_auxiliary(
+            lambda F, _: F._eval_batch(S_batch), share_auxiliary=False
+        )
 
     def lovasz_L_bound(self) -> tuple[float, int]:
         """Cache min(parent bound, sum_i |alpha_i| L_i), counting all evaluation flops.

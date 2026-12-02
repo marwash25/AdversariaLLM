@@ -218,12 +218,13 @@ class SetFnReduction(SetFunction):
         assert self.lattice_fn.n == self.n, "lattice_fn.n must match reduction_map.n"
         assert self.lattice_fn.k == self.k, "lattice_fn.k must match reduction_map.k"
     
-    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int]:
-        """Evaluate F_set on a non-empty batch of sets validated by eval_batch."""
+    def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int, Tensor]:
+        """Return F_set values and the lattice points used to evaluate them."""
         #TODO: set2ints also validates the sets, so this repeats validation. We can split map.set2ints
         # into a validating wrapper and a private implementation to avoid that.
         x = self.map.set2ints(S_batch)
-        return self.lattice_fn._eval_batch(x)
+        values, flops = self.lattice_fn._eval_batch(x)
+        return values, flops, x
 
     def _eval_chain(self, order: tuple[Tensor, Tensor]) -> tuple[Tensor, int, Tensor]:
         """Evaluate validated chain of sets via self.lattice_fn._eval_chain and return x_chain as auxiliary_data."""

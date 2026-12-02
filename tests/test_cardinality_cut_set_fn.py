@@ -21,7 +21,8 @@ def test_cardinality_cut_values_properties_and_bound(shape, dtype, alpha):
     sets = [x.reshape(shape).nonzero(as_tuple=True) for x in indicators]
     sizes = indicators.sum(dim=1).double()
     expected = 0.5 * a * sizes * (m - sizes)
-    values, flops = fn.eval_batch(sets)
+    values, flops, auxiliary = fn.eval_batch(sets)
+    assert auxiliary is None
     torch.testing.assert_close(values, expected)
     torch.testing.assert_close(values, values.flip(0))
     assert values.dtype == torch.float64 and flops == 0

@@ -30,7 +30,8 @@ def test_weighted_cut_evaluations_and_properties(shape, dtype, kind):
     indicators = ((torch.arange(1 << m)[:, None] >> torch.arange(m)) & 1).bool()
     sets = [x.reshape(n, b).nonzero(as_tuple=True) for x in indicators]
     expected = torch.stack([0.5 * Q.double()[x][:, ~x].sum() for x in indicators])
-    values, flops = fn.eval_batch(sets)
+    values, flops, auxiliary = fn.eval_batch(sets)
+    assert auxiliary is None
     torch.testing.assert_close(values, expected)
     torch.testing.assert_close(values, values.flip(0))  # F(S) = F(U minus S).
     assert values.dtype == torch.float64 and flops == 0

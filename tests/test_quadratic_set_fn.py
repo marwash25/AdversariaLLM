@@ -20,7 +20,8 @@ def test_quadratic_evaluations_match_indicator_form(shape, dtype):
     indicators = ((torch.arange(1 << m)[:, None] >> torch.arange(m)) & 1).double()
     sets = [x.reshape(n, b).nonzero(as_tuple=True) for x in indicators]
     expected = 0.5 * torch.einsum("bi,ij,bj->b", indicators, Q.double(), indicators)
-    values, flops = fn.eval_batch(sets)
+    values, flops, auxiliary = fn.eval_batch(sets)
+    assert auxiliary is None
     torch.testing.assert_close(values, expected)
     assert flops == 0 and values.dtype == torch.float64
     assert fn.eval_batch([])[0].shape == (0,)

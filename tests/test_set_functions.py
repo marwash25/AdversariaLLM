@@ -35,7 +35,70 @@ class TableSetFunction(SetFunction):
     def _eval_batch(self, S_batch):
         self.batch_calls += 1
         indices = [int((1 << (rows * self.b + cols)).sum()) for rows, cols in S_batch]
-        return self.table[indices], 7 * len(indices)
+        return self.table[indices], 7 * len(indices), None
+
+
+@pytest.mark.parametrize("empty_batch", [False, True])
+def test_batch_auxiliary_defaults_to_none(empty_batch):
+    fn = TableSetFunction()
+    sets = [] if empty_batch else [(torch.tensor([0]), torch.tensor([1]))]
+    values, flops, auxiliary = fn.eval_batch(sets)
+    assert auxiliary is None
+    assert fn.batch_calls == (0 if empty_batch else 1)
+    torch.testing.assert_close(values, torch.tensor([] if empty_batch else [5.], dtype=torch.float64))
+    assert flops == 7 * len(sets)
+
+
+@pytest.mark.parametrize("map_cls", [EneReductionMap, BinaryRepresentationMap])
+@pytest.mark.parametrize("empty_batch", [False, True])
+def test_reduction_batch_returns_evaluated_lattice_points(map_cls, empty_batch):
+    reduction_map = map_cls(k=4, n=2, device=torch.device("cpu"))
+    evaluated_points = []
+
+    def objective(x):
+        evaluated_points.append(x)
+        return x.double().square().sum(dim=1), 7 * len(x)
+
+    fn = SetFnReduction(objective, reduction_map)
+    empty = torch.empty(0, dtype=torch.long)
+    sets = [] if empty_batch else [
+        (empty, empty),
+        (torch.tensor([0, 1]), torch.tensor([0, 1])),
+        (torch.tensor([1, 1]), torch.tensor([0, 1])),
+    ]
+    expected_points = reduction_map.set2ints(sets)
+    with patch.object(reduction_map, "set2ints", wraps=reduction_map.set2ints) as map_sets:
+        values, flops, points = fn.eval_batch(sets)
+    assert map_sets.call_count == (0 if empty_batch else 1)
+    torch.testing.assert_close(values, expected_points.double().square().sum(dim=1))
+    assert flops == 7 * len(sets)
+    if empty_batch:
+        assert evaluated_points == [] and points is None
+    else:
+        torch.testing.assert_close(points, expected_points)
+        assert len(evaluated_points) == 1 and points is evaluated_points[0]
+
+
+@pytest.mark.parametrize("empty_batch", [False, True])
+@pytest.mark.parametrize("reduction_first", [False, True])
+def test_nested_linear_combination_batch_preserves_lattice_points(empty_batch, reduction_first):
+    reduction_map = BinaryRepresentationMap(k=4, n=2, device=torch.device("cpu"))
+    reduction = SetFnReduction(
+        lambda x: (x.double().square().sum(dim=1), 7 * len(x)), reduction_map,
+    )
+    modular = ModularSetFn(torch.ones(2, 2))
+    components = [reduction, modular] if reduction_first else [modular, reduction]
+    inner = LinearCombinationSetFn(components, [1., 1.])
+    fn = LinearCombinationSetFn([modular, inner], [-1., 2.])
+    sets = [] if empty_batch else [(torch.tensor([0, 1]), torch.tensor([0, 1]))]
+    values, flops, points = fn.eval_batch(sets)
+    if empty_batch:
+        assert points is None
+    else:
+        torch.testing.assert_close(points, reduction_map.set2ints(sets))
+    # 2 * (1^2 + 2^2) + 2 selected elements.
+    torch.testing.assert_close(values, torch.tensor([] if empty_batch else [12.], dtype=torch.float64))
+    assert flops == 7 * len(sets)
 
 
 def test_zero_set_function_evaluations():
@@ -46,9 +109,9 @@ def test_zero_set_function_evaluations():
     order = torch.unravel_index(torch.arange(fn.n * fn.b), shape)
     empty = (order[0][:0], order[1][:0])
     for sets in ([], [empty], [empty, order]):
-        values, flops = fn.eval_batch(sets)
+        values, flops, auxiliary = fn.eval_batch(sets)
         torch.testing.assert_close(values, torch.zeros(len(sets), dtype=torch.float64))
-        assert flops == 0
+        assert flops == 0 and auxiliary is None
     with patch.object(fn, "_eval_batch", side_effect=AssertionError("unexpected set evaluation")):
         for chain in (empty, (order[0][:1], order[1][:1]), order):
             values, flops, auxiliary = fn.eval_chain(chain)
@@ -123,7 +186,7 @@ def test_lovasz_bound_properties(values, properties, expected, calls, flops):
 def test_lovasz_bound_constructor_global_bound_and_cache(max_abs_value, expected):
     class SaturatingFunction(SetFunction):
         def _eval_batch(self, S_batch):
-            return torch.tensor([float(rows.numel() > 0) for rows, _ in S_batch], dtype=torch.float64), 7 * len(S_batch)
+            return torch.tensor([float(rows.numel() > 0) for rows, _ in S_batch], dtype=torch.float64), 7 * len(S_batch), None
 
     # Declare only submodularity to exercise the general endpoint/global bounds.
     fn = SaturatingFunction(
@@ -267,7 +330,7 @@ def test_batch_and_single_evaluation_preserve_set_identity():
     rows = [empty, torch.tensor([0]), torch.tensor([0]), torch.tensor([0, 0])]
     cols = [empty, torch.tensor([0]), torch.tensor([1]), torch.tensor([1, 0])]
 
-    values, flops = fn(list(zip(rows, cols)))
+    values, flops, auxiliary = fn(list(zip(rows, cols)))
     torch.testing.assert_close(values, torch.tensor([0., 2., 5., 1.], dtype=torch.float64))
     assert flops == 28
     value, flops = fn((rows[-1], cols[-1]))
@@ -336,7 +399,8 @@ def test_empty_batch_and_chain_do_not_evaluate_function():
     empty = torch.empty(0, dtype=torch.long)
     chain_values, chain_flops, auxiliary_data = fn.eval_chain((empty, empty))
     assert auxiliary_data is None
-    for values, flops in (fn.eval_batch([]), (chain_values, chain_flops)):
+    for values, flops, auxiliary in (fn.eval_batch([]), (chain_values, chain_flops, auxiliary_data)):
+        assert auxiliary is None
         assert values.shape == (0,) and values.device == fn.device
         assert flops == 0
     assert fn.batch_calls == 0
@@ -449,7 +513,7 @@ def test_linear_combination_max_abs_value(component_bounds, alphas, explicit, ex
 def test_linear_combination_lovasz_bound_uses_component_sum_and_counts_flops():
     class SaturatingFunction(SetFunction):
         def _eval_batch(self, S_batch):
-            return torch.tensor([float(rows.numel() > 0) for rows, _ in S_batch], dtype=torch.float64), 7 * len(S_batch)
+            return torch.tensor([float(rows.numel() > 0) for rows, _ in S_batch], dtype=torch.float64), 7 * len(S_batch), None
 
     rank = SaturatingFunction(1, 16, torch.device("cpu"), is_submodular=True, is_non_decreasing=True)
     modular = ModularSetFn(torch.ones(1, 16))
@@ -485,7 +549,7 @@ def test_linear_combination_batch_and_single_evaluation():
     rows = [empty, torch.tensor([0]), torch.tensor([0]), torch.tensor([0, 0])]
     cols = [empty, torch.tensor([0]), torch.tensor([1]), torch.tensor([1, 0])]
 
-    values, flops = fn(list(zip(rows, cols)))
+    values, flops, auxiliary = fn(list(zip(rows, cols)))
     torch.testing.assert_close(values, torch.tensor([0., 2., -2.5, 1.5], dtype=torch.float64))
     assert flops == 56
     value, flops = fn((rows[-1], cols[-1]))
@@ -532,7 +596,8 @@ def test_empty_linear_combination_inputs_do_not_evaluate_components():
     empty = torch.empty(0, dtype=torch.long)
     chain_values, chain_flops, auxiliary_data = fn.eval_chain((empty, empty))
     assert auxiliary_data is None
-    for values, flops in (fn.eval_batch([]), (chain_values, chain_flops)):
+    for values, flops, auxiliary in (fn.eval_batch([]), (chain_values, chain_flops, auxiliary_data)):
+        assert auxiliary is None
         assert values.shape == (0,) and flops == 0
     assert first.batch_calls == second.batch_calls == 0
 
@@ -550,7 +615,7 @@ def test_modular_set_function_sums_weights_and_agrees_with_chain():
     rows_list = [empty, torch.tensor([0]), torch.tensor([0]), torch.tensor([0, 1])]
     cols_list = [empty, torch.tensor([0]), torch.tensor([1]), torch.tensor([0, 1])]
 
-    values, flops = fn(list(zip(rows_list, cols_list)))
+    values, flops, auxiliary = fn(list(zip(rows_list, cols_list)))
     torch.testing.assert_close(values, torch.tensor([0.0, 1.0, 3.0, -1.0], dtype=torch.float64))
     assert values.dtype == W.dtype and values.device == W.device
     assert flops == 0
@@ -564,7 +629,7 @@ def test_modular_set_function_sums_weights_and_agrees_with_chain():
     assert chain_values.dtype == W.dtype
     assert auxiliary_data is None and chain_flops == 0
 
-    prefix_values, _ = fn(
+    prefix_values, _, _ = fn(
         [(chain_rows[: t + 1], chain_cols[: t + 1]) for t in range(chain_rows.numel())],
     )
     torch.testing.assert_close(chain_values, prefix_values)
@@ -586,7 +651,7 @@ def test_modular_set_function_distinguishes_ene_colliding_sets():
     torch.testing.assert_close(images[0], images[1])
     assert images[0].tolist() == [1]
 
-    values, flops = fn([(rows_s, cols_s), (rows_t, cols_t)])
+    values, flops, auxiliary = fn([(rows_s, cols_s), (rows_t, cols_t)])
     torch.testing.assert_close(values, torch.tensor([1.0, 3.0], dtype=torch.float64))
     assert flops == 0
     assert not hasattr(fn, "map")
@@ -619,8 +684,8 @@ def test_setfn_submodular_decomp_matrix_bounds_for_all_subsets(use_cut):
     torch.testing.assert_close(alphas, original_alphas)
     indicators = ((torch.arange(16)[:, None] >> torch.arange(4)) & 1).double()
     sets = [x.reshape(2, 2).nonzero(as_tuple=True) for x in indicators]
-    Gvalues, _ = G.eval_batch(sets)
-    Hvalues, _ = H.eval_batch(sets)
+    Gvalues, _, _ = G.eval_batch(sets)
+    Hvalues, _, _ = H.eval_batch(sets)
     Q = alphas.double().clamp(max=0)
     if use_cut:
         weights = -Q
@@ -696,7 +761,7 @@ def test_setfn_submodular_decomp_estimated_negative_bounds_do_not_certify(matrix
     assert not F.is_submodular and not G.is_submodular and H.is_submodular
     indicators = torch.tensor([[0, 0], [1, 0], [0, 1], [1, 1]])
     sets = [x.reshape(1, 2).nonzero(as_tuple=True) for x in indicators]
-    Gvalues, _ = G.eval_batch(sets)
+    Gvalues, _, _ = G.eval_batch(sets)
     torch.testing.assert_close(Gvalues - H.eval_batch(sets)[0], F.eval_batch(sets)[0])
     assert (Gvalues[1] + Gvalues[2] - Gvalues[0] - Gvalues[3]).item() == -3.
 

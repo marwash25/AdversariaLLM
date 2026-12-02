@@ -111,7 +111,7 @@ def test_callable_and_combinations_reject_low_precision_components():
 
     class Float32SetFunction(SetFunction):
         def _eval_batch(self, sets):
-            return torch.ones(len(sets), dtype=torch.float32), 0
+            return torch.ones(len(sets), dtype=torch.float32), 0, None
 
     bad_set = Float32SetFunction(1, 1, torch.device("cpu"))
     good_set = ModularSetFn(torch.ones(1, 1))
