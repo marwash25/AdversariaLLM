@@ -401,8 +401,8 @@ dsm:
     L: "normalize" # "L_bound" or "normalize" or "polyak" or float
     tie_break: null # "random" or null
   double_greedy_config:
-    randomized: False # false for deterministic; runs one full ground-set pass
-    num_trials: 1 # must be 1 if randomized is false
+    randomized: True # false for deterministic; runs one full ground-set pass
+    num_trials: 25 # must be 1 if randomized is false
   dca_config:
     dual_cone_config:
       init_w: "pca" # "pca" or "random"
