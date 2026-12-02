@@ -14,6 +14,33 @@ from tqdm import tqdm
 from .setfn_reductions import SetFnReduction
 
 
+def double_greedy_trials(
+    F_set: SetFnReduction,
+    randomized: bool = True,
+    filter_lattice: Callable[[Tensor], list[int]] | None = None,
+    num_trials: int = 1,
+):
+    """Run double greedy repeatedly and return only the winning trial's results.
+
+    Select the largest unfiltered objective over all steps, retaining the first
+    trial on ties. Returned times and FLOPs belong only to the winning trial.
+    num_trials must be positive and must be 1 for the deterministic variant.
+    Trials use successive draws from the current random state without reseeding.
+    """
+    assert num_trials >= 1, "num_trials must be positive"
+    assert randomized or num_trials == 1, "Deterministic double greedy requires num_trials == 1"
+    # TODO: Store each trial's results as an inner-loop result, as we do with DCA.
+    best_result = None
+    for trial in range(num_trials):
+        logging.info(f"Double greedy trial {trial + 1}/{num_trials}")
+        result = double_greedy(F_set, randomized, filter_lattice)
+        trial_value = max(result[0])
+        if best_result is None or trial_value > best_value:
+            best_result = result
+            best_value = trial_value
+    return best_result
+
+
 def double_greedy(
     F_set: SetFnReduction,
     randomized: bool = True,

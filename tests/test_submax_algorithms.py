@@ -11,9 +11,11 @@ from llm_quick_check.attacks.submodular_utils import (
     EneSubmodularSetFnReduction,
     SetFnReduction,
     double_greedy,
+    double_greedy_trials,
     make_lattice_filter,
 )
 from llm_quick_check.attacks.submodular_utils.setfn_reductions import BinaryRepresentationMap
+from llm_quick_check.attacks.submodular_utils import submax_algorithms
 
 
 def table_reduction(table, n, b):
@@ -113,6 +115,62 @@ def test_randomized_gain_probability(draw, expected):
     with patch("torch.rand", return_value=torch.tensor(draw)):
         result = double_greedy(fn, 1)
     assert flat_set(result[2][-1], 2) == expected
+
+
+@pytest.mark.parametrize("draws", [[0.1, 0.9, 0.9], [0.9, 0.1, 0.9], [0.9, 0.9, 0.1]])
+@pytest.mark.parametrize("use_filter", [False, True])
+def test_multiple_trials_return_only_winning_trial_results(draws, use_filter):
+    table = {frozenset(): 0., frozenset([0]): 1.,
+             frozenset([1]): 0.5, frozenset([0, 1]): 0.}
+    fn = table_reduction(table, 1, 2)
+    filter_lattice = (lambda point: [0] if point.item() != 1 else []) if use_filter else None
+    trials = []
+    single_trial = submax_algorithms.double_greedy
+
+    def record_trial(*args):
+        result = single_trial(*args)
+        trials.append(result)
+        return result
+
+    # First draw chooses between the singleton optima; the second closes the pass.
+    with patch("torch.rand", side_effect=[torch.tensor(d) for draw in draws for d in (draw, 0.5)]), \
+         patch.object(submax_algorithms, "double_greedy", side_effect=record_trial), \
+         patch.object(fn, "eval_batch", wraps=fn.eval_batch) as evaluate:
+        result = double_greedy_trials(fn, filter_lattice=filter_lattice, num_trials=3)
+
+    assert result[0] == [0., 1., 1.]
+    if use_filter:
+        # Keep the unfiltered winner even though another trial has a better valid value.
+        assert result[1] == [0., 0., -float("inf")]
+        assert result[2][-1] is None
+        assert max(max(trial[1]) for trial in trials) == 0.5
+    else:
+        assert result[1] == result[0]
+        assert flat_set(result[2][-1], 2) == {0}
+    valid = [i for i, S in enumerate(result[2]) if S is not None]
+    torch.testing.assert_close(result[5][valid], fn.map.set2ints([result[2][i] for i in valid]))
+    assert len(trials) == 3 and evaluate.call_count == 9
+    assert result is trials[draws.index(0.1)]  # Includes the winner's own times and FLOPs.
+    assert result[4] == [14] * 3
+
+
+def test_multiple_trials_keep_first_history_on_ties():
+    table = {frozenset(): 0., frozenset([0]): 1.,
+             frozenset([1]): 1., frozenset([0, 1]): 0.}
+    fn = table_reduction(table, 1, 2)
+    with patch("torch.rand", side_effect=[torch.tensor(d) for d in [0.1, 0.5, 0.9, 0.5]]):
+        result = double_greedy_trials(fn, num_trials=2)
+    assert flat_set(result[2][-1], 2) == {0}
+
+
+@pytest.mark.parametrize("randomized,num_trials", [(True, 0), (True, -1), (False, 2)])
+def test_invalid_trial_counts_fail_before_evaluating(randomized, num_trials):
+    fn = SetFnReduction(lambda x: (x.double().sum(dim=1), 0), BinaryRepresentationMap(
+        k=2, n=1, device=torch.device("cpu")
+    ))
+    with patch.object(fn, "eval_batch", side_effect=AssertionError("unexpected evaluation")), \
+         pytest.raises(AssertionError, match="num_trials"):
+        double_greedy_trials(fn, randomized=randomized, num_trials=num_trials)
 
 
 @pytest.mark.parametrize("randomized", [0, 1])

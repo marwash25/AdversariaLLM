@@ -15,7 +15,7 @@ from .attack import Attack, AttackResult, AttackStepResult, GenerationConfig, Si
 from ..lm_utils import prepare_conversation, TokenMergeError, generate_ragged_batched, get_flops, get_disallowed_ids, filter_suffix, with_max_batchsize
 from ..types import Conversation
 from .cache_utils import fingerprint_hash8, load_torch_cache_if_fingerprint_matches, make_fingerprint
-from .submodular_utils import EneSubmodularSetFnReduction, latticefn_dr_submodular_decomp, setfn_submodular_decomp, make_lattice_prefix_filter, make_lattice_filter, SetFnReduction, pgm_lovasz_set, dca_dsm, double_greedy
+from .submodular_utils import EneSubmodularSetFnReduction, latticefn_dr_submodular_decomp, setfn_submodular_decomp, make_lattice_prefix_filter, make_lattice_filter, SetFnReduction, pgm_lovasz_set, dca_dsm, double_greedy_trials
 from .embeddings_dual_cone import _find_embeddings_dual_cone_w, _sorted_valid_projections
 
 
@@ -77,8 +77,9 @@ class PGMConfig:
 
 @dataclass
 class DoubleGreedyConfig:
-    """Config for double greedy on the negative loss (one full ground-set pass)."""
+    """Config for double greedy on the negative loss (one ground-set pass per trial)."""
     randomized: bool = True
+    num_trials: int = 1  # Must be 1 for the deterministic variant.
 
 
 @dataclass
@@ -414,10 +415,11 @@ class DSMAttack(Attack):
             filter_lattice = make_lattice_filter(filter_fn, filter_zero)
             setup_time = time.time() - t_start
             setup_flops = loss_0_flops
-            values, filtered_values, _, times, flops, discrete_sols_filtered = double_greedy(
+            values, filtered_values, _, times, flops, discrete_sols_filtered = double_greedy_trials(
                 negative_F_set,
                 randomized=self.config.double_greedy_config.randomized,
                 filter_lattice=filter_lattice,
+                num_trials=self.config.double_greedy_config.num_trials,
             )
             discrete_obj_values = [-value for value in values]
             discrete_obj_values_filtered = [-value for value in filtered_values]

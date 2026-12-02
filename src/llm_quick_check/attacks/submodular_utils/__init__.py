@@ -25,7 +25,7 @@ from .setfn_reductions import (
     SetFnReduction,
 )
 from .diffsubmin_algorithms import pgm_lovasz_set, dca_dsm, make_lattice_prefix_filter, make_lattice_filter, trim_ground_set
-from .submax_algorithms import double_greedy
+from .submax_algorithms import double_greedy, double_greedy_trials
 
 __all__ = [
     "CallableLatticeFunction",
@@ -53,6 +53,7 @@ __all__ = [
     "dca_dsm",
     "pgm_lovasz_set",
     "double_greedy",
+    "double_greedy_trials",
     "trim_ground_set",
     "setfn_submodular_decomp",
 ]
