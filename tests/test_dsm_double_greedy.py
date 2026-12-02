@@ -51,10 +51,10 @@ def test_double_greedy_minimizes_loss_and_preserves_filtered_steps(monkeypatch, 
         double_greedy_trials = dsm.double_greedy_trials
 
         def reject_all_solutions(*args, **kwargs):
-            values, _, sols, times, flops, filtered_ids = double_greedy_trials(*args, **kwargs)
+            values, _, sols, times, flops, filtered_ids, best_trial_idx = double_greedy_trials(*args, **kwargs)
             # Invalid solutions have no usable token IDs and must never be decoded.
             filtered_ids.fill_(1000)
-            return values, [-float("inf")] * len(values), sols, times, flops, filtered_ids
+            return values, [-float("inf")] * len(values), sols, times, flops, filtered_ids, best_trial_idx
 
         monkeypatch.setattr(dsm, "double_greedy_trials", reject_all_solutions)
 

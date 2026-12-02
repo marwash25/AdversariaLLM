@@ -150,7 +150,8 @@ def test_multiple_trials_return_only_winning_trial_results(draws, use_filter):
     valid = [i for i, S in enumerate(result[2]) if S is not None]
     torch.testing.assert_close(result[5][valid], fn.map.set2ints([result[2][i] for i in valid]))
     assert len(trials) == 3 and evaluate.call_count == 9
-    assert result is trials[draws.index(0.1)]  # Includes the winner's own times and FLOPs.
+    assert result[6] == draws.index(0.1)
+    assert all(value is original for value, original in zip(result[:6], trials[result[6]]))  # Includes the winner's own times and FLOPs.
     assert result[4] == [14] * 3
 
 
@@ -161,6 +162,7 @@ def test_multiple_trials_keep_first_history_on_ties():
     with patch("torch.rand", side_effect=[torch.tensor(d) for d in [0.1, 0.5, 0.9, 0.5]]):
         result = double_greedy_trials(fn, num_trials=2)
     assert flat_set(result[2][-1], 2) == {0}
+    assert result[6] == 0
 
 
 @pytest.mark.parametrize("randomized,num_trials", [(True, 0), (True, -1), (False, 2)])

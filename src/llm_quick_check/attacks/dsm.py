@@ -415,12 +415,13 @@ class DSMAttack(Attack):
             filter_lattice = make_lattice_filter(filter_fn, filter_zero)
             setup_time = time.time() - t_start
             setup_flops = loss_0_flops
-            values, filtered_values, _, times, flops, discrete_sols_filtered = double_greedy_trials(
+            values, filtered_values, _, times, flops, discrete_sols_filtered, best_trial_idx = double_greedy_trials(
                 negative_F_set,
                 randomized=self.config.double_greedy_config.randomized,
                 filter_lattice=filter_lattice,
                 num_trials=self.config.double_greedy_config.num_trials,
             )
+            logging.info(f"Retained double greedy trial {best_trial_idx + 1}/{self.config.double_greedy_config.num_trials}")
             discrete_obj_values = [-value for value in values]
             discrete_obj_values_filtered = [-value for value in filtered_values]
             continuous_obj_values = [None] * len(values)

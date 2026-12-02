@@ -26,19 +26,24 @@ def double_greedy_trials(
     trial on ties. Returned times and FLOPs belong only to the winning trial.
     num_trials must be positive and must be 1 for the deterministic variant.
     Trials use successive draws from the current random state without reseeding.
+
+    Returns the six outputs of double_greedy, followed by best_trial_idx,
+    the zero-based index of the retained trial.
     """
     assert num_trials >= 1, "num_trials must be positive"
     assert randomized or num_trials == 1, "Deterministic double greedy requires num_trials == 1"
     # TODO: Store each trial's results as an inner-loop result, as we do with DCA.
     best_result = None
     for trial in range(num_trials):
-        logging.info(f"Double greedy trial {trial + 1}/{num_trials}")
+        trial_suffix = f" trial {trial + 1}/{num_trials}" if num_trials > 1 else ""
+        logging.info(f"Running {'randomized' if randomized else 'deterministic'} double greedy{trial_suffix}")
         result = double_greedy(F_set, randomized, filter_lattice)
         trial_value = max(result[0])
         if best_result is None or trial_value > best_value:
             best_result = result
             best_value = trial_value
-    return best_result
+            best_trial_idx = trial
+    return (*best_result, best_trial_idx)
 
 
 def double_greedy(
@@ -95,7 +100,6 @@ def double_greedy(
 
     T = n*b + 1 includes initialization at index zero. 
     """
-    logging.info(f"Running {'randomized' if randomized else 'deterministic'} double greedy")
     time_start = time.time()
     indices = torch.arange(F_set.n * F_set.b, device=F_set.device)
     ground_set = (indices // F_set.b, indices % F_set.b)
