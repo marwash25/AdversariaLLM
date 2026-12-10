@@ -199,7 +199,7 @@ class SetFnReduction(SetFunction):
     """Reduction from a lattice function F: V^n -> R where V = {0, 1,..., k - 1},
     to a set function F_set: 2^U -> R, U:= [n] x [b], using a SetToLatticeMap for M.
 
-    F is expected to be normalized, i.e., F(0) = 0, and its evaluators must return float64 values.
+    F is expected to be normalized, i.e., F(0) = 0, and its evaluators must return float32 or float64 values.
     """
 
     def __init__(

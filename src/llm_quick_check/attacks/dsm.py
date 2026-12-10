@@ -158,6 +158,7 @@ def compute_loss(
     target_mask: torch.BoolTensor,
     attack_mask: torch.BoolTensor,
     lm_reg_weight: float = 0.0,
+    loss_dtype: torch.dtype = torch.float64,
 ) -> tuple[Tensor, Tensor]:
     """Computes the cross-entropy loss on target tokens (-log p(y|q,x)) plus
     language-model regularizer lm_reg_weight * cross-entropy loss on attack
@@ -174,10 +175,11 @@ def compute_loss(
         #TODO: maybe simpler to not shift target_mask earlier
         attack_mask: bool mask of shape (seq_len,); True on attack tokens.
         lm_reg_weight: Multiplier for the language-model regularizer.
+        loss_dtype: Precision for loss values and regularizer accumulation.
 
     Returns:
-        loss: Float64 tensor of shape (batch_size,). Cross-entropy is computed in float32 then
-            converted to float64.
+        loss: Tensor of shape (batch_size,) with dtype loss_dtype (float64 by default).
+            Cross-entropy is computed in float32 then converted to loss_dtype.
         flops: Tensor of shape (batch_size,), number of flops for the forward pass per attack_id`
         Same scalar estimate for all since same sequence length.
 
@@ -196,11 +198,11 @@ def compute_loss(
     shift_labels = input_ids[:, 1:]
     tgt_logit_mask = target_mask[:-1]
 
-    loss = _masked_cross_entropy(shift_logits, shift_labels, tgt_logit_mask).double()
+    loss = _masked_cross_entropy(shift_logits, shift_labels, tgt_logit_mask).to(loss_dtype)
     if lm_reg_weight > 0.0:
         assert attack_mask is not None, "attack_mask is required when lm_reg_weight > 0.0"
         atk_logit_mask = attack_mask[1:]  # shift to the left
-        reg_loss = _masked_cross_entropy(shift_logits, shift_labels, atk_logit_mask).double()
+        reg_loss = _masked_cross_entropy(shift_logits, shift_labels, atk_logit_mask).to(loss_dtype)
         loss += lm_reg_weight * reg_loss
 
 
@@ -219,6 +221,7 @@ def compute_loss_with_max_batchsize(
     target_mask: torch.BoolTensor,
     attack_mask: torch.BoolTensor,
     lm_reg_weight: float = 0.0,
+    loss_dtype: torch.dtype = torch.float64,
 ) -> tuple[Tensor, int]:
     """Wrap compute_loss in with_max_batchsize only if batch_size is large enough to trigger OOM error
     to avoid unnecessary overhead of with_max_batchsize if batch_size is small.
@@ -227,7 +230,7 @@ def compute_loss_with_max_batchsize(
     I did get OOM error with eval_all_pairs which uses batch_size n*b*(n*b-1)/2.
     """
     batch_size = attack_ids.shape[0]
-    compute_loss_fn = lambda attack_ids: compute_loss(model, attack_ids, original_tokens, target_mask, attack_mask, lm_reg_weight)
+    compute_loss_fn = lambda attack_ids: compute_loss(model, attack_ids, original_tokens, target_mask, attack_mask, lm_reg_weight, loss_dtype)
     if batch_size > 2**11: # adjust threshold as needed
         loss, flops = with_max_batchsize(compute_loss_fn, attack_ids)
     else:
@@ -353,8 +356,11 @@ class DSMAttack(Attack):
         # define loss_fn over V^n where V = {0, 1, ..., valid_vocab_size - 1} and n = n_optim_tokens
         # on the permuted embedding matrix. Need to apply embeddings_perm (defined on V^n, so should be applied first)
         # and map back to original token ids
+        # Use float32 for standalone PGM and float64 for other optimizers.
+        loss_dtype = torch.float32 if self.config.optimizer == "pgm" else torch.float64
+        logging.info("Loss and optimization precision: %s", loss_dtype)
         loss_fn = lambda attack_ids: compute_loss_with_max_batchsize(
-            model, self.valid_token_ids[self._embeddings_perm[attack_ids]], tokens, target_mask, attack_mask, self.config.lm_reg_weight
+            model, self.valid_token_ids[self._embeddings_perm[attack_ids]], tokens, target_mask, attack_mask, self.config.lm_reg_weight, loss_dtype
         )
         zero_attack_ids = torch.zeros_like(inv_perm_ids_init)
         loss_0, loss_0_flops = loss_fn(zero_attack_ids)

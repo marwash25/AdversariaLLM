@@ -109,16 +109,29 @@ def test_general_pgm_projection_gap_and_filtered_history(reject_all, is_submodul
 
 @pytest.mark.parametrize("L", [3., "L_bound", "normalize", "polyak"])
 @pytest.mark.parametrize("gap_tol", [None, 1e-6])
-def test_reduction_set_histories_align_with_stacked_lattice_points(L, gap_tol):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_reduction_set_histories_align_with_stacked_lattice_points(L, gap_tol, dtype):
     reduction_map = EneReductionMap(k=4, n=2, device=torch.device("cpu"))
-    fn = SetFnReduction(lambda x: (x[:, 0].double() - x[:, 1].double().square(), 7 * len(x)), reduction_map)
+    fn = SetFnReduction(lambda x: (x[:, 0].to(dtype) - x[:, 1].to(dtype).square(), 7 * len(x)), reduction_map)
     X = torch.full((fn.n, fn.b), 0.5)
+    iterates = []
+    original_subgradient = fn.subgradient_lovasz_extension
+
+    def record_precision(X, tie_breaker):
+        iterates.append(X.clone())
+        subgradient_result = original_subgradient(X, tie_breaker)
+        assert subgradient_result[0].dtype == dtype
+        assert subgradient_result[2].dtype == dtype
+        return subgradient_result
+
     settings = dict(
         num_steps=3, L=L, gap_tol=gap_tol, tie_break="random",
         filter_prefixes=make_lattice_prefix_filter(lambda chain: list(range(0, len(chain), 2)), True),
     )
     torch.manual_seed(12)
-    result = pgm_lovasz_set(fn, X, **settings)
+    with patch.object(fn, "subgradient_lovasz_extension", side_effect=record_precision):
+        result = pgm_lovasz_set(fn, X, **settings)
+    assert all(iterate.dtype == dtype for iterate in iterates[1:])
     best, _, values, filtered_values, _, _, sets, times, flops, best_point, points = result
     assert points.shape == (len(values), fn.n) and points.dtype == torch.long
     assert len(times) == len(values)

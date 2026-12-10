@@ -21,7 +21,7 @@ class LatticeFunction(ABC):
     Subclasses should implement _eval_batch and can override _eval_chain, _eval_neighbors,
     and _eval_singletons_removal_marginals to provide a more efficient implementation.
 
-    All public and private evaluators must return float64 values.
+    All public and private evaluators must return float32 or float64 values.
     """
 
     def __init__(self, k: int, n: int):
@@ -59,7 +59,7 @@ class LatticeFunction(ABC):
         assert x.dim() == 2 and x.shape[1] == self.n, "x must have shape (batch_size, n)"
         self._assert_in_Vn(x)
         Fvalues, flops = self._eval_batch(x)
-        assert Fvalues.dtype == torch.float64, "_eval_batch must return float64 values"
+        assert Fvalues.dtype in (torch.float32, torch.float64), "_eval_batch must return float32 or float64 values"
         assert Fvalues.shape == (x.shape[0],), "_eval_batch must return one scalar per input row"
         assert Fvalues.device == x.device, "_eval_batch must return values on the same device as x"
         return Fvalues, flops
@@ -130,7 +130,7 @@ class LatticeFunction(ABC):
             return torch.empty((0,), dtype=torch.float64, device=rows.device), 0, x_chain
 
         Fvalues, flops, evaluated_chain = self._eval_chain(order, weights, x_chain)
-        assert Fvalues.dtype == torch.float64, "_eval_chain must return float64 values"
+        assert Fvalues.dtype in (torch.float32, torch.float64), "_eval_chain must return float32 or float64 values"
         assert Fvalues.shape == (m,), "_eval_chain must return one scalar per chain step"
         assert Fvalues.device == rows.device, "_eval_chain must return values on the same device as rows"
         if x_chain is not None:
@@ -193,7 +193,7 @@ class LatticeFunction(ABC):
         self._assert_eval_neighbors_inputs(x, weights, x_neighbors)
         weights = torch.unique(weights, sorted=True)
         Fvalues, flops, evaluated_neighbors = self._eval_neighbors(x, weights, x_neighbors)
-        assert Fvalues.dtype == torch.float64, "_eval_neighbors must return float64 values"
+        assert Fvalues.dtype in (torch.float32, torch.float64), "_eval_neighbors must return float32 or float64 values"
         assert Fvalues.shape == (evaluated_neighbors.shape[0],), (
             "_eval_neighbors must return one scalar per neighbor"
         )
@@ -419,9 +419,9 @@ class SequentialLatticeFunction(LatticeFunction):
 
 
 class CallableLatticeFunction(LatticeFunction):
-    """Wrap a batched callable F returning (float64 values, flops).
+    """Wrap a batched callable F returning (float32 or float64 values, flops).
 
-    The callable must return return float64 values. This adapter checks the output dtype instead of silently casting it.
+    The callable must return float32 or float64 values. This adapter checks the output dtype instead of silently casting it.
     """
 
     __slots__ = ("_F",)
@@ -432,7 +432,7 @@ class CallableLatticeFunction(LatticeFunction):
 
     def _eval_batch(self, x: Tensor) -> tuple[Tensor, int]:
         values, flops = self._F(x)
-        assert values.dtype == torch.float64, "Callable lattice functions must return float64 values"
+        assert values.dtype in (torch.float32, torch.float64), "Callable lattice functions must return float32 or float64 values"
         return values, flops
 
 
