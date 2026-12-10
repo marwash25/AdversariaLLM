@@ -16,8 +16,6 @@ hydra:
     dir: ${root_dir}/multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}/
   job:
     chdir: true
-    env_set:
-      PYTHONOPTIMIZE: "1" # to disable asserts
   sweep:
     dir: ${root_dir}/multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}/
 
