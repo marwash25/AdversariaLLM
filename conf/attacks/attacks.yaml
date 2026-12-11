@@ -398,7 +398,7 @@ dsm:
   optimizer: "pgm" # "pgm", "dca", or "double_greedy"
   pgm_config:
     num_steps: 3200
-    L: "L_bound" # "L_bound" or "normalize" or "polyak" or float
+    L: "normalize" # "L_bound" or "normalize" or "polyak" or float
     tie_break: null # "random" or null
   double_greedy_config:
     randomized: True # false for deterministic; runs one full ground-set pass
