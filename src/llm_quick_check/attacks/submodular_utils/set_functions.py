@@ -250,7 +250,7 @@ class SetFunction(ABC):
         order: tuple[Tensor, Tensor] | None = None,
         Fvalues: Tensor | None = None,
         auxiliary_input: object | None = None,
-        filter_prefixes: Callable[[tuple[Tensor, Tensor], object | None], list[int]] | None = None,
+        filter_prefixes: Callable[[object | None], list[int]] | None = None,
     ) -> tuple[
         tuple[float, tuple[Tensor, Tensor] | None, object | None],
         tuple[float, tuple[Tensor, Tensor] | None, object | None],
@@ -269,7 +269,7 @@ class SetFunction(ABC):
             Fvalues: Optional 1D tensor of length n * b with Fvalues[i] = F(S^{i+1}) (F(emptyset) not included).
             auxiliary_input: Optional subclass-defined cached output from eval_chain, passed to 
                 _round_auxiliary_output.
-            filter_prefixes: Optional callback called once with (order, auxiliary_input).
+            filter_prefixes: Optional callback called once with auxiliary_input.
                 Returns a list of prefix indices in 0... n * b, with zero representing the empty set.
                 An empty result retains none; no callback retains all prefixes.
         Returns:
@@ -284,7 +284,6 @@ class SetFunction(ABC):
             _, order, Fvalues, _, auxiliary_input = self.subgradient_lovasz_extension(X)
 
         rows, cols = order
-        eligible_prefixes = filter_prefixes(order, auxiliary_input) if filter_prefixes is not None else None
         values = torch.cat([Fvalues.new_zeros(1), Fvalues])
 
         def select(eligible_prefixes=None):
@@ -302,7 +301,7 @@ class SetFunction(ABC):
             return F_min, S_min, auxiliary_output
 
         unfiltered = select()
-        filtered = unfiltered if eligible_prefixes is None else select(eligible_prefixes)
+        filtered = unfiltered if filter_prefixes is None else select(filter_prefixes(auxiliary_input))
         return unfiltered, filtered
 
     def _round_auxiliary_output(self, min_idx: int, auxiliary_input: object | None) -> object | None:

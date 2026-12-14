@@ -50,9 +50,10 @@ def make_lattice_filter(
 
     return filter_lattice
 
+
 def make_lattice_prefix_filter(
     filter_fn: Callable[[Tensor], list[int]] | None = None, filter_zero: bool = False
-) -> Callable[[tuple[Tensor, Tensor], object | None], list[int]] | None:
+) -> Callable[[Tensor], list[int]] | None:
     """Build a filter_prefixes callback using the cached lattice chain.
 
     filter_fn returns retained nonempty chain-row indices. 
@@ -64,8 +65,7 @@ def make_lattice_prefix_filter(
         assert not filter_zero, "filter_zero requires filter_fn"
         return None
 
-    def filter_prefixes(order: tuple[Tensor, Tensor], auxiliary_input: object | None) -> list[int]:
-        x_chain = auxiliary_input
+    def filter_prefixes(x_chain: Tensor) -> list[int]:
         retain_idx = filter_fn(x_chain)
         return ([] if filter_zero else [0]) + [i + 1 for i in sorted(retain_idx)]
 
@@ -110,7 +110,7 @@ def pgm_lovasz_set(
     L: float | Literal["L_bound", "normalize", "polyak"],
     tie_break: Literal["random"] | Tensor | None = None,
     gap_tol: float | None = None,
-    filter_prefixes: Callable[[tuple[Tensor, Tensor], object | None], list[int]] | None = None,
+    filter_prefixes: Callable[[object | None], list[int]] | None = None,
     enable_trimming: bool = True,
 ):
     """Apply projected subgradient method (PGM) to the problem min_{X in [0,1]^n x b} f_L(X)
