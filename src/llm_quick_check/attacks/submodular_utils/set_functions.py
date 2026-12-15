@@ -78,13 +78,22 @@ class SetFunction(ABC):
                 torch.cat((cols, cols.new_tensor([col]))))
 
     @staticmethod
-    def remove_from_set(S: tuple[Tensor, Tensor], u: tuple[int, int]) -> tuple[Tensor, Tensor]:
+    def remove_from_set(
+        S: tuple[Tensor, Tensor], u: tuple[int, int], position: int | None = None
+    ) -> tuple[Tensor, Tensor]:
         """Return new row/column tensors for S minus {u}, without modifying S.
 
-        u must belong to S.
+        u must belong to S. If supplied, position is the index of u in the
+        paired row and column tensors of S.
         """
         rows, cols = S
         row, col = u
+        if position is not None:
+            assert (0 <= position < rows.numel() and
+                    rows[position] == row and cols[position] == col), "position must point to u"
+            return (torch.cat((rows[:position], rows[position + 1:])),
+                    torch.cat((cols[:position], cols[position + 1:])))
+
         match = (rows == row) & (cols == col)
         assert match.any(), "u must belong to S"
         return rows[~match], cols[~match]
@@ -455,11 +464,13 @@ class SetFunction(ABC):
             flops: Flop count for evaluating all neighbors, int.
         """
         assert_valid_set(S, n=self.n, b=self.b, device=self.device)
-        values, flops, auxiliary_data = self._eval_neighbors(S)
+        S_neighbors = []
+        values, flops, auxiliary_data = self._eval_neighbors(S, S_neighbors)
         assert values.dtype in (torch.float32, torch.float64), "_eval_neighbors must return float32 or float64 values"
         assert values.shape == (self.n * self.b,), "_eval_neighbors must return values for all n * b distinct neighbors"
+        S_neighbor_at = lambda idx: S_neighbors[idx] if S_neighbors else self._neighbor(S, idx)
         unfiltered, filtered = self._select_best_neighbors(
-            values, auxiliary_data, filter_neighbors, lambda idx: self._neighbor(S, idx)
+            values, auxiliary_data, filter_neighbors, S_neighbor_at
         )
         return unfiltered, filtered, flops
 
@@ -470,7 +481,7 @@ class SetFunction(ABC):
         filter_neighbors: Callable[[object | None], list[int]] | None,
         neighbor_at: Callable[[int], tuple[Tensor, Tensor]],
     ):
-        """Select both minima, constructing only the winning sets from their indices."""
+        """Select both minima and retrieve the winning sets by index."""
         def select(eligible_indices=None):
             eligible_values = values if eligible_indices is None else values[eligible_indices]
             if eligible_values.numel() == 0:
@@ -493,8 +504,9 @@ class SetFunction(ABC):
 
         Args:
             S: Validated set represented by (rows, cols).
-            S_neighbors: Optional list shared across components of a linear combination.
-                The first component requiring explicit sets fills the empty list.
+            S_neighbors: Optional list of the n * b neighbors of S in flattened (i, j)
+                order, each represented by (rows, cols). If None, construct a new list.
+                Fill an empty list in place or use a populated list as supplied.
         Returns:
             Fvalues: Tensor of shape (n * b,). For u = (i, j),
                 Fvalues[i * b + j] = F(S ∪ {u}) if u is absent from S,
@@ -505,8 +517,19 @@ class SetFunction(ABC):
         if S_neighbors is None:
             S_neighbors = []
         if not S_neighbors:
-            # modify the list in place so later components of LinearCombinationSetFn can reuse it.
-            S_neighbors.extend(self._neighbor(S, idx) for idx in range(self.n * self.b))
+            positions: list[list[int | None]] = [[None] * self.b for _ in range(self.n)]
+            for position, (i, j) in enumerate(torch.stack(S, dim=1).tolist()):
+                positions[i][j] = position
+
+            # Fill the shared list in place to be reused.
+            for i in range(self.n):
+                for j in range(self.b):
+                    position = positions[i][j]
+                    if position is None:
+                        neighbor = self.add_to_set(S, (i, j))
+                    else:
+                        neighbor = self.remove_from_set(S, (i, j), position=position)
+                    S_neighbors.append(neighbor)
         return self._eval_batch(S_neighbors)
 
     def _neighbor(self, S: tuple[Tensor, Tensor], idx: int) -> tuple[Tensor, Tensor]:

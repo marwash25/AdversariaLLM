@@ -65,6 +65,28 @@ def test_best_neighbors_match_all_single_bit_flips():
     assert fn.batch_calls == len(fn.table)
 
 
+def test_neighbors_preserve_pair_order_for_unsorted_set():
+    fn = TableSetFunction()
+    S = torch.tensor([1, 0, 1]), torch.tensor([0, 1, 1])
+    neighbors = []
+    fn._eval_neighbors(S, neighbors)
+
+    # Removing the first, middle, or last pair must preserve the remaining order.
+    expected = [fn._neighbor(S, idx) for idx in range(fn.n * fn.b)]
+    torch.testing.assert_close(neighbors, expected)
+
+
+def test_best_neighbors_reuse_evaluated_sets_for_both_winners():
+    fn = TableSetFunction()
+    S = torch.tensor([1]), torch.tensor([1])
+    with patch.object(fn, "_eval_batch", wraps=fn._eval_batch) as evaluate:
+        best, filtered, _ = fn.get_best_neighbors(S, lambda _: [2, 3])
+
+    neighbors = evaluate.call_args.args[0]
+    assert best[1] is neighbors[0]
+    assert filtered[1] is neighbors[3]
+
+
 def test_best_neighbors_filter_and_tie_order():
     fn = ZeroSetFn(2, 3, device=torch.device("cpu"))
     S = (torch.tensor([1, 0]), torch.tensor([2, 0]))
