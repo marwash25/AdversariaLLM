@@ -134,7 +134,7 @@ def pgm_lovasz_set(
         it is used as a fixed tie-breaking order at every iteration. If None, ties are broken by the original order.
         gap_tol: Stop when duality gap is less than gap_tol.
         Use only if F_set is submodular, otherwise duality gap is not guaranteed to converge.
-        filter_prefixes: Optional callback taking (order, auxiliary_input) and returning
+        filter_prefixes: Optional callback taking the chain's auxiliary data and returning
         eligible prefix indices for filtered rounding.
         enable_trimming: Trim the ground set before optimization when F_set.is_submodular
         is True. Defaults to True; ignored for functions not known to be submodular.
@@ -445,7 +445,7 @@ def dca_dsm(
         # compute lovasz extension of F at X (for logging and checking convergence) and round (for logging and getting current discrete sol).
         # TODO: if we use integral solutions, no need to keep track of continuous obj values since they'll be equal to discrete ones.
         subgradient_F, order, Fvalues, flops_subgrad_F, x_chain = F_set.subgradient_lovasz_extension(X, tie_breaker) # use same tie breaker?
-        (F_round, _, x_round), (F_round_filtered, _, x_round_filtered) = F_set.round_lovasz_extension(
+        (F_round, S_round, x_round), (F_round_filtered, _, x_round_filtered) = F_set.round_lovasz_extension(
             order=order, Fvalues=Fvalues, auxiliary_input=x_chain,
             filter_prefixes=filter_prefixes, 
         )
@@ -493,9 +493,11 @@ def dca_dsm(
         )
 
         if prev_cont_value - continuous_obj_values[result_idx] <= outer_tol:
-            F_best_neighbor, best_neighbor, F_best_neighbor_filtered, best_neighbor_filtered, flops_local_search = F_set.get_best_neighbors(
-                x_round, filter_neighbors
+            unfiltered, filtered, flops_local_search = F_set.get_best_neighbors(
+                S_round, filter_neighbors, set_neighbors_only=False, x=x_round
             )
+            F_best_neighbor, S_best_neighbor, _ = unfiltered
+            F_best_neighbor_filtered, _, best_neighbor_filtered = filtered
             # include local search time and flops
             times[result_idx] = time.time() - time_start - (times[0] if iter == 0 else 0.0)
             flops[result_idx] += flops_local_search
@@ -503,12 +505,13 @@ def dca_dsm(
             if F_best_neighbor < F_round:
                 logging.info(f"DCA converged after {result_idx} outer steps but not to a local min, restarting from best neighbor "
                              f"with discrete obj value {F_best_neighbor:.4f} and discrete obj value filtered {F_best_neighbor_filtered:.4f}.")
-                X = F_set.map.ints2binary(best_neighbor.unsqueeze(0))[0].to(dtype=torch.long)
+                X = torch.zeros_like(X, dtype=torch.long)
+                X[S_best_neighbor] = 1
                 discrete_obj_values[result_idx] = F_best_neighbor
                 # use current filtered discrete solution if better than best filtered neighbor
                 discrete_obj_values_filtered[result_idx] = min(F_best_neighbor_filtered, F_round_filtered)
                 discrete_sols_filtered[result_idx] = best_neighbor_filtered if F_best_neighbor_filtered < F_round_filtered else x_round_filtered
-                # X is set to the binary matrix corresponding to R(best_neighbor), so f_L(X) = F_set(R(best_neighbor)) = F(M(R(best_neighbor))) = F_best_neighbor
+                # X is the binary matrix corresponding to R(best_neighbor), so f_L(X) = F_set(R(best_neighbor)) = F(M(R(best_neighbor))) = F_best_neighbor
                 continuous_obj_values[result_idx] = F_best_neighbor 
 
             else:

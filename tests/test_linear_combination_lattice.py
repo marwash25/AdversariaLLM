@@ -30,11 +30,11 @@ class PolynomialLatticeFunction(LatticeFunction):
         self.last_chain = x_chain
         return self._values(x_chain), 13, x_chain
 
-    def _eval_neighbors(self, x, weights, x_neighbors=None):
+    def _eval_neighbors(self, x, moves, x_neighbors=None):
         self.neighbor_calls += 1
         self.supplied_neighbors = x_neighbors
         if x_neighbors is None:
-            x_neighbors = self._build_neighbors(x, weights)
+            x_neighbors = self._build_neighbors(x, moves)
         self.last_neighbors = x_neighbors
         return self._values(x_neighbors), 19, x_neighbors
 

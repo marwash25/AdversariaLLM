@@ -11,7 +11,9 @@ from llm_quick_check.attacks.submodular_utils.lattice_functions import (
     SequentialLatticeFunction,
 )
 from llm_quick_check.attacks.submodular_utils.lattice_fn_instances import QuadraticLatticeFn, EmbeddingQuadraticLatticeFn
-from llm_quick_check.attacks.submodular_utils.setfn_reductions import EneReductionMap, SetFnReduction
+from llm_quick_check.attacks.submodular_utils.setfn_reductions import (
+    BinaryRepresentationMap, EneReductionMap, SetFnReduction,
+)
 
 
 class BatchQuadratic(LatticeFunction):
@@ -302,17 +304,92 @@ def test_neighbor_selection_preserves_ties_and_filtering():
     F = BatchQuadratic()
     reduction = SetFnReduction(F, EneReductionMap(k=4, n=2, device=torch.device("cpu")))
     x = torch.tensor([1, 1])
+    S = reduction.map.ints2set(x[None])[0]
     values, expected_flops, neighbors = F.eval_neighbors(x, reduction.map.weights)
 
     def retain_additions(candidates):
         torch.testing.assert_close(candidates, neighbors)
         return (candidates.sum(dim=1) > x.sum()).nonzero().flatten().tolist()
 
-    best, point, filtered, filtered_point, flops = reduction.get_best_neighbors(x, retain_additions)
+    (best, best_set, point), (filtered, filtered_set, filtered_point), flops = reduction.get_best_neighbors(
+        S, retain_additions, set_neighbors_only=False, x=x
+    )
     assert best == 1. and filtered == 5. and flops == expected_flops
     torch.testing.assert_close(point, torch.tensor([0, 1]))
     torch.testing.assert_close(filtered_point, torch.tensor([2, 1]))
-    assert reduction.get_best_neighbors(x, lambda _: [])[2] == float("inf")
-    unfiltered = reduction.get_best_neighbors(x)
-    assert unfiltered[0] == unfiltered[2] == values.min().item()
-    torch.testing.assert_close(unfiltered[1], unfiltered[3])
+    torch.testing.assert_close(reduction.map.set2ints([best_set, filtered_set]), torch.stack([point, filtered_point]))
+    assert reduction.get_best_neighbors(S, lambda _: [], set_neighbors_only=False)[1] == (float("inf"), None, None)
+    unfiltered, filtered, _ = reduction.get_best_neighbors(S, set_neighbors_only=False)
+    assert unfiltered is filtered and unfiltered[0] == values.min().item()
+
+
+@pytest.mark.parametrize("sequential_first", [False, True])
+@pytest.mark.parametrize("supply_neighbors", [False, True])
+def test_explicit_moves_preserve_rows_signs_and_repetitions(sequential_first, supply_neighbors):
+    batch, sequential = BatchQuadratic(), IncrementalQuadratic()
+    components = [sequential, batch] if sequential_first else [batch, sequential]
+    F = LinearCombinationLatticeFn(components, [2., -1.])
+    x = torch.tensor([1, 2])
+    moves = torch.tensor([1, 0, 1, 0, 0, 1]), torch.tensor([1, -1, -1, 1, -1, 1])
+    expected = torch.tensor([[1, 3], [0, 2], [1, 1], [2, 2], [0, 2], [1, 3]])
+    # Distinct moves in order: (0, -1), (0, +1), (1, -1), (1, +1).
+    supplied = torch.tensor([[0, 2], [2, 2], [1, 1], [1, 3]]) if supply_neighbors else None
+    with patch.object(batch, "_eval_batch", wraps=batch._eval_batch) as evaluate:
+        values, flops, neighbors = F.eval_neighbors(x, torch.tensor([1, 1]), supplied, moves=moves)
+    torch.testing.assert_close(neighbors, expected)
+    torch.testing.assert_close(values, expected.double().square().sum(dim=1))
+    if supply_neighbors:
+        assert evaluate.call_args.args[0] is supplied
+    assert batch.batch_calls == 1 and sequential.add_calls == 4
+    assert flops == 4 * 11 + 11 + 4 * 3
+    torch.testing.assert_close(sequential.current_x, x)
+
+
+def test_explicit_moves_require_one_supplied_point_per_distinct_move():
+    F = BatchQuadratic()
+    moves = torch.tensor([0, 0]), torch.tensor([1, 1])
+    supplied = torch.tensor([[2, 2], [2, 2]])
+    with pytest.raises(AssertionError, match="one point per distinct move"):
+        F.eval_neighbors(torch.tensor([1, 2]), torch.tensor([1]), supplied, moves=moves)
+    assert F.batch_calls == 0
+
+
+@pytest.mark.parametrize("map_type,k", [(BinaryRepresentationMap, 4), (EneReductionMap, 5)])
+def test_reduction_set_neighbors_match_every_bit_flip(map_type, k):
+    mapping = map_type(k=k, n=2, device=torch.device("cpu"))
+    fn = SetFnReduction(lambda x: (x.double().square().sum(dim=1), 7 * len(x)), mapping)
+    nb = fn.n * fn.b
+    toggles = torch.eye(nb, dtype=torch.bool)
+    for mask in range(1 << nb):
+        present = (mask & (1 << torch.arange(nb))).bool()
+        S = present.view(fn.n, fn.b).nonzero(as_tuple=True)
+        candidates = (present ^ toggles).view(nb, fn.n, fn.b)
+        points = mapping.binary2ints(candidates)
+        expected = points.double().square().sum(dim=1)
+        values, flops, neighbors = fn._eval_neighbors(S)
+        torch.testing.assert_close(neighbors, points)
+        torch.testing.assert_close(values, expected)
+        assert flops == 7 * len(torch.unique(points, dim=0))
+
+        best, filtered, cost = fn.get_best_neighbors(S)
+        idx = expected.argmin()
+        assert best is filtered and best[0] == expected[idx] and cost == flops
+        actual = torch.zeros(fn.n, fn.b, dtype=torch.bool)
+        actual[best[1]] = True
+        torch.testing.assert_close(actual, candidates[idx])
+        torch.testing.assert_close(best[2], points[idx])
+
+
+def test_set_and_unrestricted_neighbors_of_noncanonical_set():
+    mapping = EneReductionMap(k=5, n=1, device=torch.device("cpu"))
+    fn = SetFnReduction(lambda x: (-x[:, 0].double(), 7 * len(x)), mapping)
+    S = torch.tensor([0]), torch.tensor([2])  # Weight 2, rather than two weights of 1.
+    x = torch.tensor([2])
+    with patch.object(mapping, "set2ints", side_effect=AssertionError("unexpected remapping")), \
+         patch.object(mapping, "binary2ints", side_effect=AssertionError("unexpected remapping")):
+        best, filtered, flops = fn.get_best_neighbors(S, lambda points: [1], x=x)
+        unrestricted, _, all_flops = fn.get_best_neighbors(S, set_neighbors_only=False, x=x)
+    assert best[0] == filtered[0] == -3. and flops == 14
+    assert best[1][1].tolist() == [2, 0] and filtered[1][1].tolist() == [2, 1]
+    assert unrestricted[0] == -4. and all_flops == 28
+    torch.testing.assert_close(mapping.set2ints([unrestricted[1]])[0], unrestricted[2])

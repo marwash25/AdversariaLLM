@@ -10,6 +10,7 @@ from llm_quick_check.attacks.submodular_utils import (
     LinearCombinationSetFn,
     ModularSetFn,
     SetFnReduction,
+    make_lattice_filter,
     make_lattice_prefix_filter,
     dca_dsm,
     pgm_lovasz_set,
@@ -21,6 +22,17 @@ def test_prefix_filter_without_callback():
     assert make_lattice_prefix_filter() is None
     with pytest.raises(AssertionError, match="filter_zero requires filter_fn"):
         make_lattice_prefix_filter(None, filter_zero=True)
+
+
+@pytest.mark.parametrize("filter_zero", [False, True])
+def test_lattice_filters_use_prefix_lengths_and_neighbor_row_indices(filter_zero):
+    def retain(points):
+        return (points[:, 0] == 2).nonzero().flatten().tolist()
+
+    prefixes = make_lattice_prefix_filter(retain, filter_zero)
+    neighbors = make_lattice_filter(retain, filter_zero)
+    assert prefixes(torch.tensor([[1], [2]])) == ([2] if filter_zero else [0, 2])
+    assert neighbors(torch.tensor([[2], [0]])) == ([0] if filter_zero else [0, 1])
 
 
 def test_trimming_preserves_zero_marginals_and_updates_input():
@@ -85,7 +97,7 @@ def test_general_pgm_projection_gap_and_filtered_history(reject_all, is_submodul
     X = torch.tensor([[0.9, 0.1]], dtype=torch.float64)
     result = pgm_lovasz_set(
         fn, X, num_steps=5, L=1., gap_tol=0.,
-        filter_prefixes=(lambda order, auxiliary: []) if reject_all else None,
+        filter_prefixes=(lambda _: []) if reject_all else None,
     )
     best, continuous, values, filtered, continuous_values, gaps, sets, times, flops, auxiliary, auxiliary_history = result
     torch.testing.assert_close(best, (torch.tensor([0]), torch.tensor([1])))
@@ -203,7 +215,7 @@ def test_pgm_preserves_mixed_set_values_and_cached_points(prefixes):
          patch.object(reduction_map, "set2ints", side_effect=AssertionError("unexpected remapping")):
         result = pgm_lovasz_set(
             fn, X, num_steps=0, L=1.,
-            filter_prefixes=None if prefixes is None else lambda order, auxiliary: prefixes,
+            filter_prefixes=None if prefixes is None else lambda _: prefixes,
         )
     assert len(calls) == 1 and len(result) == 11
     torch.testing.assert_close(result[0], X.nonzero(as_tuple=True))
@@ -227,6 +239,26 @@ def test_reduction_accepts_one_element_continuous_warm_start():
         result = pgm_lovasz_set(fn, X, num_steps=0, L=1.)
     torch.testing.assert_close(result[1], X)
     assert result[4] == [-0.25]
+
+
+def test_dca_restarts_from_unrestricted_neighbor_outside_set_neighborhood():
+    # R(2) uses both unit weights. Its one-element neighbors map to 1 or 4,
+    # while the unrestricted +1 move reaches the optimum at 3.
+    mapping = EneReductionMap(k=5, n=1, device=torch.device("cpu"))
+    table = torch.tensor([0., -2., -4., -5., 0.], dtype=torch.float64)
+    F = SetFnReduction(lambda x: (table[x[:, 0]], 7 * len(x)), mapping)
+    H = SetFnReduction(lambda x: (-3. * x[:, 0].double().square(), 0), mapping)
+    G = LinearCombinationSetFn([F, H], [1., 1.], is_submodular=True)
+    S = mapping.ints2set(torch.tensor([[2]]))[0]
+    best_set_neighbor, _, _ = F.get_best_neighbors(S)
+    assert best_set_neighbor[0] == -2.
+    result = dca_dsm(
+        F, G, H, torch.tensor([2]), num_outer_steps=2, num_inner_steps=0,
+        inner_solver="pgm", L="normalize",
+    )
+    assert result[0] == result[1] == result[2] == [-4., -5., -5.]
+    torch.testing.assert_close(result[3], torch.tensor([[2], [3], [3]]))
+    assert result[5][1] == 7 * (3 + 4)  # Outer chain plus all four feasible lattice moves.
 
 
 @pytest.mark.parametrize("batched", [False, True])

@@ -164,6 +164,19 @@ def test_chain_and_removal_marginals_match_direct_evaluation(cls, offset):
     assert cached is marginals and flops == 0
 
 
+@pytest.mark.parametrize("cls", [SequentialQuadratic, CachedQuadratic])
+def test_neighbor_queries_use_one_state_and_preserve_S(cls):
+    fn = cls()
+    S = torch.tensor([1, 0]), torch.tensor([1, 0])
+    expected, _, _ = fn.eval_batch([fn._neighbor(S, i) for i in range(4)])
+    with patch.object(fn, "init_state", wraps=fn.init_state) as initialize:
+        values, flops, auxiliary = fn._eval_neighbors(S)
+    torch.testing.assert_close(values, expected)
+    assert auxiliary is None and initialize.call_count == 1
+    assert flops == (18 + 4 * 3 if cls is CachedQuadratic else 11 + 4 * 11)
+    torch.testing.assert_close(S, (torch.tensor([1, 0]), torch.tensor([1, 0])))
+
+
 @pytest.mark.parametrize("query", [False, True])
 def test_default_queries_and_updates_reject_invalid_membership(query):
     fn = SequentialQuadratic()

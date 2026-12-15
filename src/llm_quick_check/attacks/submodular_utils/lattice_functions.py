@@ -170,75 +170,74 @@ class LatticeFunction(ABC):
             self._assert_in_Vn(x_neighbors)
 
     def eval_neighbors(
-        self, x: Tensor, weights: Tensor, x_neighbors: Tensor | None = None
+        self, x: Tensor, weights: Tensor, x_neighbors: Tensor | None = None,
+        *, moves: tuple[Tensor, Tensor] | None = None,
     ) -> tuple[Tensor, int, Tensor]:
-        """Evaluate F for all distinct neighbors x ± weights[j] e_i in V^n.
+        """Evaluate F at neighbors x ± weights[j] e_i in V^n.
 
-        Default: construct x_neighbors when absent and evaluate via _eval_batch.
-        Override _eval_neighbors for efficiency.
+        By default, evaluate all valid additions followed by all valid removals,
+        each in flattened (i, j) order using sorted unique weights.
+
+        With moves supplied, evaluate F once per distinct (row, signed weight)
+        pair. Then expand the evaluated neighbors and their values to match the
+        original order and multiplicity of the requested moves.
 
         Args:
             x: Tensor of shape (n,).
-            weights: Strictly positive long tensor of shape (b,). Sorted unique weights
-                are used for neighbor evaluation.
-            x_neighbors: Optional long tensor of shape (num_neighbors, n), ordered as
-                all valid additions followed by all valid removals, each in flattened (i,j)
-                order using the sorted unique positive weights, without duplicates.
-                A supplied tensor must follow this order and is reused without modification.
+            weights: Strictly positive long tensor of shape (b,).
+            x_neighbors: Optional long tensor of shape (num_distinct_moves, n).
+                Use the default order above when moves is None. When moves is 
+                supplied, order the points by row and then by signed weight,
+                both in ascending order.
+            moves: Optional pair (rows, signed_weights) of 1D long tensors. Move t
+                adds signed_weights[t] to coordinate rows[t] of x.
         Returns:
             Fvalues: Tensor of shape (num_neighbors,) with Fvalues[i] = F(x_neighbors[i]).
-            flops: flop count, int.
-            x_neighbors: Evaluated neighbors of shape (num_neighbors, n), or the supplied tensor itself.
+            flops: Flop count for the distinct neighbors, int.
+            x_neighbors: Evaluated neighbors of shape (num_neighbors, n) in request
+                order, including repetitions. When moves is None, a supplied
+                tensor is returned unchanged.
         """
         self._assert_eval_neighbors_inputs(x, weights, x_neighbors)
-        weights = torch.unique(weights, sorted=True)
-        Fvalues, flops, evaluated_neighbors = self._eval_neighbors(x, weights, x_neighbors)
+        if moves is None:
+            weights = torch.unique(weights, sorted=True)
+            add_rows, add_cols = (x[:, None] + weights < self.k).nonzero(as_tuple=True)
+            rmv_rows, rmv_cols = (x[:, None] >= weights).nonzero(as_tuple=True)
+            rows = torch.cat((add_rows, rmv_rows))
+            steps = torch.cat((weights[add_cols], -weights[rmv_cols]))
+        else:
+            # Equal weights give the same point only for the same coordinate and sign.
+            distinct_moves, inverse = torch.unique(torch.stack(moves, dim=1), dim=0, sorted=True, return_inverse=True)
+            rows, steps = distinct_moves.unbind(dim=1)
+            assert torch.isin(steps.abs(), weights).all(), "moves must use the supplied weights"
+            self._assert_in_Vn(x[rows] + steps)
+
+        if x_neighbors is not None:
+            assert len(x_neighbors) == len(rows), "x_neighbors must contain one point per distinct move"
+        Fvalues, flops, evaluated_neighbors = self._eval_neighbors(x, (rows, steps), x_neighbors)
         assert Fvalues.dtype in (torch.float32, torch.float64), "_eval_neighbors must return float32 or float64 values"
-        assert Fvalues.shape == (evaluated_neighbors.shape[0],), (
-            "_eval_neighbors must return one scalar per neighbor"
-        )
+        assert Fvalues.shape == rows.shape, "_eval_neighbors must return one scalar per neighbor"
         assert Fvalues.device == x.device, "_eval_neighbors must return values on the same device as x"
         if x_neighbors is not None:
             assert evaluated_neighbors is x_neighbors, "_eval_neighbors must return the supplied x_neighbors tensor"
+        if moves is not None:
+            Fvalues = Fvalues[inverse]
+            evaluated_neighbors = evaluated_neighbors[inverse]
         return Fvalues, flops, evaluated_neighbors
 
-    def _build_neighbors(self, x: Tensor, weights: Tensor) -> Tensor:
-        """Construct neighbors from sorted unique positive weights."""
-        # get neighbors of x in V^n in the order:
-        # 1) all x + weights[j] e_i in V^n for all i, j
-        # 2) all x - weights[j] e_i in V^n for all i, j
-
-        # enumerate all (i, j) pairs in [n] x [b]
-        b = weights.numel()
-        i_idx = torch.arange(self.n, device=x.device, dtype=torch.long).repeat_interleave(b)  # (n*b,)
-        j_idx = torch.arange(b, device=x.device, dtype=torch.long).repeat(self.n)  # (n*b,)
-        weights = weights[j_idx]  # (n*b,)
-
-        # check if the neighbor is in V^n
-        add_valid = (x[i_idx] + weights) <= self.k - 1
-        rmv_valid = (x[i_idx] - weights) >= 0
-        num_add = add_valid.sum().item()
-        num_rmv = rmv_valid.sum().item()
-        x_neighbors = x.unsqueeze(0).expand(num_add + num_rmv, self.n).clone()
-
-        if num_add > 0:
-            add_cols = i_idx[add_valid]
-            add_rows = torch.arange(num_add, device=x.device, dtype=torch.long)
-            x_neighbors[add_rows, add_cols] += weights[add_valid]
-
-        if num_rmv > 0:
-            rmv_cols = i_idx[rmv_valid]
-            rmv_rows = torch.arange(num_rmv, device=x.device, dtype=torch.long) + num_add
-            x_neighbors[rmv_rows, rmv_cols] -= weights[rmv_valid]
-
+    def _build_neighbors(self, x: Tensor, moves: tuple[Tensor, Tensor]) -> Tensor:
+        """Construct one neighbor per distinct (row, signed weight) pair."""
+        rows, steps = moves
+        x_neighbors = x.expand(len(rows), self.n).clone()
+        x_neighbors[torch.arange(len(rows), device=x.device), rows] += steps
         return x_neighbors
 
     def _eval_neighbors(
-        self, x: Tensor, weights: Tensor, x_neighbors: Tensor | None = None
+        self, x: Tensor, moves: tuple[Tensor, Tensor], x_neighbors: Tensor | None = None
     ) -> tuple[Tensor, int, Tensor]:
-        """Neighbor evaluation with validated inputs and sorted unique positive weights."""
+        """Evaluate neighbors corresponding to the distinct moves in the supplied order."""
         if x_neighbors is None:
-            x_neighbors = self._build_neighbors(x, weights)
+            x_neighbors = self._build_neighbors(x, moves)
         if x_neighbors.shape[0] == 0:
             return torch.empty(0, dtype=torch.float64, device=x.device), 0, x_neighbors
         Fvalues, flops = self._eval_batch(x_neighbors)
@@ -369,53 +368,32 @@ class SequentialLatticeFunction(LatticeFunction):
         return Fvalues, flops, x_chain
 
     def _eval_neighbors(
-        self, x: Tensor, weights: Tensor, x_neighbors: Tensor | None = None
+        self, x: Tensor, moves: tuple[Tensor, Tensor], x_neighbors: Tensor | None = None
     ) -> tuple[Tensor, int, Tensor]:
-        """Incremental neighbor evaluation with sorted unique positive weights.
-        Expects x_neighbors in this order: all x + weights[j] e_i in V^n,
-        then all x - weights[j] e_i in V^n. Collect points from add/remove when x_neighbors is absent."""
-        add_valid = (x[:, None] + weights) <= self.k - 1
-        rmv_valid = (x[:, None] - weights) >= 0
-        num_neighbors = (add_valid.sum() + rmv_valid.sum()).item()
+        """Evaluate distinct additions and removals with state anchored at x."""
+        rows, steps = moves
         build_neighbors = x_neighbors is None
         if build_neighbors:
-            x_neighbors = x.new_empty((num_neighbors, self.n))
-        else:
-            assert x_neighbors.shape[0] == num_neighbors, "x_neighbors must contain all valid additions and removals"
-        if num_neighbors == 0:
+            x_neighbors = x.new_empty((len(rows), self.n))
+        if len(rows) == 0:
             return torch.empty(0, dtype=torch.float64, device=x.device), 0, x_neighbors
 
-        # set state to x
-        # TODO: add option to provide F(x) so we don't need to recompute it. Can just call self._set_state(x, F_val) in this case.
+        # TODO: add option to provide F(x) so we don't need to recompute it.
         F_val, flops = self.eval_update(x)
-        Fvalues = torch.empty((x_neighbors.shape[0],), dtype=F_val.dtype, device=x.device)
-        b = weights.shape[0]
-        idx = 0
-        for i in range(self.n):
-            for j in range(b):
-                if add_valid[i, j]:
-                    new_val, new_x, flops_add = self.add(i, weights[j])
-                    if build_neighbors:
-                        x_neighbors[idx] = new_x
-                    else:
-                        assert torch.equal(new_x, x_neighbors[idx]), "new_x should match x_neighbors[idx]"
-                    Fvalues[idx] = new_val
-                    flops += flops_add
-                    idx += 1
-        for i in range(self.n):
-            for j in range(b):
-                if rmv_valid[i, j]:
-                    new_val, new_x, flops_rmv = self.remove(i, weights[j])
-                    if build_neighbors:
-                        x_neighbors[idx] = new_x
-                    else:
-                        assert torch.equal(new_x, x_neighbors[idx]), "new_x should match x_neighbors[idx]"
-                    Fvalues[idx] = new_val
-                    flops += flops_rmv
-                    idx += 1
-        assert idx == x_neighbors.shape[0], "idx should match x_neighbors.shape[0]"
+        Fvalues = F_val.new_empty(len(rows))
+        for idx, (i, step) in enumerate(zip(rows.tolist(), steps)):
+            if step > 0:
+                new_val, new_x, step_flops = self.add(i, step)
+            else:
+                # Calling add(i, step) would bypass any subclass override of remove.
+                new_val, new_x, step_flops = self.remove(i, -step)
+            if build_neighbors:
+                x_neighbors[idx] = new_x
+            else:
+                assert torch.equal(new_x, x_neighbors[idx]), "new_x should match x_neighbors[idx]"
+            Fvalues[idx] = new_val
+            flops += step_flops
         return Fvalues, flops, x_neighbors
-
 
 
 class CallableLatticeFunction(LatticeFunction):
@@ -466,11 +444,11 @@ class LinearCombinationLatticeFn(LinearCombinationMixin[LatticeFunction], Lattic
         )
 
     def _eval_neighbors(
-        self, x: Tensor, weights: Tensor, x_neighbors: Tensor | None = None
+        self, x: Tensor, moves: tuple[Tensor, Tensor], x_neighbors: Tensor | None = None
     ) -> tuple[Tensor, int, Tensor]:
         # The first component constructs the neighbors; subsequent components share them.
         return self._eval_linear_comb_with_auxiliary(
-            lambda F, neighbors: F._eval_neighbors(x, weights, neighbors), x_neighbors
+            lambda F, neighbors: F._eval_neighbors(x, moves, neighbors), x_neighbors
         )
 
 def make_zero_lattice_fn(k: int, n: int) -> LatticeFunction:
