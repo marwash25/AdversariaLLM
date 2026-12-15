@@ -13,6 +13,10 @@ from .set_functions import assert_valid_set
 # TODO: for now we only use flops for forward passes. Create a class for cross-entropy loss that tracks flops count
 # in its state, and remove flops everywhere else
 
+# TODO: remove x_neighbors and x_chain as inputs to the public eval_neighbors and eval_chain wrappers.
+# Currently no caller in the repository outside tests uses these inputs with the public wrappers.
+# LinearCombinationLatticeFn already shares these tensors through the private methods.
+# Supplying x_neighbors for explicit moves requires callers to match the internal order of deduplicated moves.
 class LatticeFunction(ABC):
     """Base class for lattice function F: V^n -> R, where V = {0, 1,..., k - 1}.
     
