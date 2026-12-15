@@ -229,8 +229,7 @@ class SetFnReduction(SetFunction):
         # this is more efficient than the default _eval_chain which would call SetFnReduction.eval_batch on S^i's 
         # and compute each x^i separately (O(n * b) vs O((n * b)^2))
         if order[0].numel() == 0:
-            x_chain = torch.empty((0, self.n), dtype=torch.long, device=self.device)
-            return torch.empty(0, dtype=torch.float64, device=self.device), 0, x_chain
+            return self.lattice_fn.eval_chain(order, self.map.weights)
         return self.lattice_fn._eval_chain(order, self.map.weights)
 
     # TODO: deduplicate repeated map weights in _eval_singletons and

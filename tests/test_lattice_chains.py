@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from llm_quick_check.attacks.submodular_utils.lattice_functions import (
+    CallableLatticeFunction,
     LatticeFunction,
     LinearCombinationLatticeFn,
     SequentialLatticeFunction,
@@ -51,6 +52,17 @@ def chain():
         torch.tensor([1, 2]),
         torch.tensor([[0, 2], [1, 2], [1, 3], [3, 3]]),
     )
+
+
+def test_empty_batch_skips_wrapped_callable():
+    def objective(x):
+        pytest.fail("An empty batch should not evaluate the objective")
+
+    fn = CallableLatticeFunction(k=4, n=2, F=objective)
+    x = torch.empty((0, 2), dtype=torch.long)
+    values, flops = fn.eval_batch(x)
+    assert values.shape == (0,) and values.dtype == torch.float64
+    assert values.device == x.device and flops == 0
 
 
 @pytest.mark.parametrize("factory", [BatchQuadratic, IncrementalQuadratic])
@@ -160,7 +172,7 @@ def test_empty_chain_does_not_evaluate(factory, supply_chain):
     indices = torch.empty(0, dtype=torch.long)
     supplied = torch.empty((0, 2), dtype=torch.long) if supply_chain else None
     values, flops, x_chain = F.eval_chain((indices, indices), torch.tensor([1, 2]), supplied)
-    assert values.shape == (0,)
+    assert values.shape == (0,) and values.dtype == torch.float64
     assert x_chain.shape == (0, 2) and x_chain.dtype == torch.long
     assert values.device == x_chain.device == indices.device
     assert flops == 0
@@ -273,12 +285,26 @@ def test_empty_neighbors_do_not_evaluate(supply_neighbors, weights):
             torch.tensor([1, 2]), torch.tensor(weights, dtype=torch.long), supplied
         )
         assert values.shape == (0,) and neighbors.shape == (0, 2) and flops == 0
+        assert values.dtype == torch.float64
         assert neighbors.dtype == torch.long and values.device == neighbors.device
         if supply_neighbors:
             assert neighbors is supplied
     assert batch.batch_calls == 0
     assert sequential.batch_inputs == [] and sequential.add_calls == 0
     assert sequential.current_x is None
+
+
+def test_empty_explicit_moves_skip_component_evaluation():
+    component = BatchQuadratic()
+    fn = LinearCombinationLatticeFn([component], [1.])
+    empty = torch.empty(0, dtype=torch.long)
+    supplied = torch.empty((0, 2), dtype=torch.long)
+    with patch.object(component, "_eval_neighbors", side_effect=AssertionError("unexpected evaluation")):
+        values, flops, neighbors = fn.eval_neighbors(
+            torch.tensor([1, 2]), torch.tensor([1]), supplied, moves=(empty, empty)
+        )
+    assert values.shape == (0,) and values.dtype == torch.float64
+    assert flops == 0 and neighbors is supplied
 
 
 @pytest.mark.parametrize("factory", [BatchQuadratic, IncrementalQuadratic])

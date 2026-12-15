@@ -50,6 +50,8 @@ class LatticeFunction(ABC):
     def eval_batch(self, x: Tensor) -> tuple[Tensor, int]:
         """Evaluate F on a batch of inputs in V^n.
 
+        An empty batch returns an empty float64 tensor and zero flops without calling _eval_batch.
+
         Args:
             x: Tensor of shape (batch_size, n). Each row is an integer vector in V^n.
         Returns:
@@ -58,6 +60,8 @@ class LatticeFunction(ABC):
         """
         assert x.dim() == 2 and x.shape[1] == self.n, "x must have shape (batch_size, n)"
         self._assert_in_Vn(x)
+        if x.shape[0] == 0:
+            return torch.empty(0, dtype=torch.float64, device=x.device), 0
         Fvalues, flops = self._eval_batch(x)
         assert Fvalues.dtype in (torch.float32, torch.float64), "_eval_batch must return float32 or float64 values"
         assert Fvalues.shape == (x.shape[0],), "_eval_batch must return one scalar per input row"
@@ -124,10 +128,12 @@ class LatticeFunction(ABC):
             assert x_chain.shape == (m, self.n), "x_chain must have shape (m, n)"
             assert x_chain.device == rows.device, "x_chain must be on the same device as rows"
             self._assert_in_Vn(x_chain)
+
         if m == 0:
             if x_chain is None:
                 x_chain = torch.empty((0, self.n), dtype=torch.long, device=rows.device)
-            return torch.empty((0,), dtype=torch.float64, device=rows.device), 0, x_chain
+            Fvalues, flops = self.eval_batch(x_chain)
+            return Fvalues, flops, x_chain
 
         Fvalues, flops, evaluated_chain = self._eval_chain(order, weights, x_chain)
         assert Fvalues.dtype in (torch.float32, torch.float64), "_eval_chain must return float32 or float64 values"
@@ -182,6 +188,8 @@ class LatticeFunction(ABC):
         pair. Then expand the evaluated neighbors and their values to match the
         original order and multiplicity of the requested moves.
 
+        If there are no neighbors, return empty values and zero flops without evaluating F.
+
         Args:
             x: Tensor of shape (n,).
             weights: Strictly positive long tensor of shape (b,).
@@ -214,6 +222,13 @@ class LatticeFunction(ABC):
 
         if x_neighbors is not None:
             assert len(x_neighbors) == len(rows), "x_neighbors must contain one point per distinct move"
+
+        if len(rows) == 0:
+            if x_neighbors is None:
+                x_neighbors = x.new_empty((0, self.n))
+            Fvalues, flops = self.eval_batch(x_neighbors)
+            return Fvalues, flops, x_neighbors
+
         Fvalues, flops, evaluated_neighbors = self._eval_neighbors(x, (rows, steps), x_neighbors)
         assert Fvalues.dtype in (torch.float32, torch.float64), "_eval_neighbors must return float32 or float64 values"
         assert Fvalues.shape == rows.shape, "_eval_neighbors must return one scalar per neighbor"
@@ -235,11 +250,9 @@ class LatticeFunction(ABC):
     def _eval_neighbors(
         self, x: Tensor, moves: tuple[Tensor, Tensor], x_neighbors: Tensor | None = None
     ) -> tuple[Tensor, int, Tensor]:
-        """Evaluate neighbors corresponding to the distinct moves in the supplied order."""
+        """Evaluate a nonempty batch of neighbors corresponding to distinct moves in the supplied order."""
         if x_neighbors is None:
             x_neighbors = self._build_neighbors(x, moves)
-        if x_neighbors.shape[0] == 0:
-            return torch.empty(0, dtype=torch.float64, device=x.device), 0, x_neighbors
         Fvalues, flops = self._eval_batch(x_neighbors)
         return Fvalues, flops, x_neighbors
 
@@ -375,8 +388,6 @@ class SequentialLatticeFunction(LatticeFunction):
         build_neighbors = x_neighbors is None
         if build_neighbors:
             x_neighbors = x.new_empty((len(rows), self.n))
-        if len(rows) == 0:
-            return torch.empty(0, dtype=torch.float64, device=x.device), 0, x_neighbors
 
         # TODO: add option to provide F(x) so we don't need to recompute it.
         F_val, flops = self.eval_update(x)

@@ -1,4 +1,4 @@
-"""Float64 evaluation contracts and cancellation-sensitive DSM calculations."""
+"""Evaluation precision and cancellation-sensitive DSM calculations."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -101,17 +101,36 @@ def test_set_evaluation_paths_return_float64(kind):
         assert values.dtype == torch.float64
 
 
-def test_float32_neighbors_preserve_precision_and_combinations_require_float64():
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_linear_combinations_preserve_float32_and_promote_mixed_values(dtype):
+    first = CallableLatticeFunction(2, 1, lambda x: (x[:, 0].float(), 3))
+    second = CallableLatticeFunction(2, 1, lambda x: (x[:, 0].to(dtype), 5))
+    mapping = EneReductionMap(2, 1, torch.device("cpu"))
+    lattice = LinearCombinationLatticeFn([first, second], [2., -0.5])
+    combined = LinearCombinationSetFn(
+        [SetFnReduction(first, mapping), SetFnReduction(second, mapping)], [2., -0.5]
+    )
+    point = torch.tensor([1])
+    S = (torch.tensor([0]), torch.tensor([0]))
+    for value, flops in (lattice.eval_single(point), combined.eval_single(S)):
+        torch.testing.assert_close(value, torch.tensor(1.5, dtype=dtype))
+        assert flops == 8
+    for values in (
+        lattice.eval_chain(S, mapping.weights)[0], combined.eval_chain(S)[0],
+        lattice.eval_neighbors(torch.tensor([0]), mapping.weights)[0],
+    ):
+        torch.testing.assert_close(values, torch.tensor([1.5], dtype=dtype))
+    assert combined.get_best_neighbors(S)[0][0] == 0.
+
+
+def test_float32_neighbors_preserve_precision_and_half_precision_is_rejected():
     lattice = CallableLatticeFunction(2, 1, lambda x: (x.float().sum(dim=1), 0))
-    good_lattice = make_zero_lattice_fn(2, 1)
     point = torch.tensor([1])
     assert lattice.eval_single(point)[0].dtype == torch.float32
     assert lattice.eval_neighbors(point, torch.tensor([1]))[0].dtype == torch.float32
     low_precision = CallableLatticeFunction(2, 1, lambda x: (x.half().sum(dim=1), 0))
     with pytest.raises(AssertionError, match="float32 or float64"):
         low_precision.eval_single(point)
-    with pytest.raises(AssertionError, match="float64"):
-        LinearCombinationLatticeFn([good_lattice, lattice], [1., 1.]).eval_single(point)
 
     reduction = SetFnReduction(lattice, EneReductionMap(2, 1, torch.device("cpu")))
     good_set = ModularSetFn(torch.ones(1, 1))
@@ -129,9 +148,10 @@ def test_float32_neighbors_preserve_precision_and_combinations_require_float64()
             evaluate(S)
 
     # The mixin must reject the component even though the sum would promote to double.
-    for evaluate in ("eval_single", "eval_chain", "get_best_neighbors"):
-        with pytest.raises(AssertionError, match="float64"):
-            getattr(LinearCombinationSetFn([good_set, reduction], [1., 1.]), evaluate)(S)
+    mixed = LinearCombinationSetFn([good_set, low_precision_set], [1., 1.])
+    for evaluate in (mixed.eval_single, mixed.eval_chain, mixed.get_best_neighbors):
+        with pytest.raises(AssertionError, match="float32 or float64"):
+            evaluate(S)
 
 
 @pytest.mark.parametrize("binary", [False, True])

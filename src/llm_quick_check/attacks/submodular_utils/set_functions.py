@@ -116,7 +116,7 @@ class SetFunction(ABC):
     ) -> tuple[Tensor, int, object | None]:
         """Evaluate F on a batch of sets in [n] x [b].
 
-        An empty batch returns an empty tensor, zero flops, and None without calling _eval_batch.
+        An empty batch returns an empty float64 tensor, zero flops, and None without calling _eval_batch.
 
         Args:
             S_batch: List of batch_size (rows, cols) tuples of 1D long tensors.
@@ -159,7 +159,9 @@ class SetFunction(ABC):
            for i in [m], m length of rows/cols (empty set not included)
 
         Default: evaluate all S^i's via _eval_batch. Override _eval_chain for more efficient evaluation.
-        An empty chain returns empty values and zero flops without objective evaluation.
+        _eval_chain must handle empty chains because auxiliary data varies by subclass,
+        return empty values and zero flops without objective evaluation.
+
 
         Args:
             order: Tuple (rows, cols) of 1D long tensors of length m <= n * b, listing distinct
@@ -182,7 +184,7 @@ class SetFunction(ABC):
         """Evaluate validated chain of sets in one batch."""
         rows, cols = order
         if rows.numel() == 0:
-            return torch.empty(0, dtype=torch.float64, device=self.device), 0, None
+            return self.eval_batch([])
         S_batch = [(rows[:t + 1], cols[:t + 1]) for t in range(rows.numel())]
         return self._eval_batch(S_batch)
 
@@ -601,12 +603,12 @@ class SequentialSetFunction(SetFunction):
         """Evaluate a chain by accepting each incremental addition."""
         rows, cols = order
         m = rows.numel()
-        values = torch.empty(m, dtype=torch.float64, device=self.device)
         if m == 0:
-            return values, 0, None
+            return self.eval_batch([])
 
         first_set = rows[:1], cols[:1]
         state, flops = self.init_state(first_set)
+        values = state.value.new_empty(m)
         values[0] = state.value
         for i in range(1, m):
             u = rows[i].item(), cols[i].item()
@@ -638,7 +640,7 @@ class SequentialSetFunction(SetFunction):
         r"""Return F(U) - F(U \ {u}), the negative of each remove_marginal."""
         indices = torch.arange(self.n * self.b, device=self.device)
         full, flops = self.init_state((indices // self.b, indices % self.b))
-        marginals = torch.empty((self.n, self.b), dtype=torch.float64, device=self.device)
+        marginals = full.value.new_empty((self.n, self.b))
         for row in range(self.n):
             for col in range(self.b):
                 marginal, step_flops = self.remove_marginal(full, (row, col))

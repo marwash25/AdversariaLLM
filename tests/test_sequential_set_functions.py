@@ -164,6 +164,22 @@ def test_chain_and_removal_marginals_match_direct_evaluation(cls, offset):
     assert cached is marginals and flops == 0
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_chain_and_removal_marginals_preserve_objective_dtype(dtype):
+    class Cardinality(SequentialSetFunction):
+        def _eval_batch(self, sets):
+            values = torch.tensor([rows.numel() for rows, _ in sets], dtype=dtype, device=self.device)
+            return values, 0, None
+
+    fn = Cardinality(1, 2, torch.device("cpu"))
+    empty = torch.empty(0, dtype=torch.long)
+    assert fn.eval_chain((empty, empty))[0].dtype == fn.eval_batch([])[0].dtype == torch.float64
+    values, _, _ = fn.eval_chain((torch.tensor([0, 0]), torch.tensor([1, 0])))
+    marginals, _ = fn.get_singleton_removal_marginals()
+    torch.testing.assert_close(values, torch.tensor([1., 2.], dtype=dtype))
+    torch.testing.assert_close(marginals, torch.ones(1, 2, dtype=dtype))
+
+
 @pytest.mark.parametrize("cls", [SequentialQuadratic, CachedQuadratic])
 def test_neighbor_queries_use_one_state_and_preserve_S(cls):
     fn = cls()
