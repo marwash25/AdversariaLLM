@@ -95,16 +95,23 @@ def test_general_pgm_projection_gap_and_filtered_history(reject_all, is_submodul
     if not is_submodular:
         fn.is_submodular = False
     X = torch.tensor([[0.9, 0.1]], dtype=torch.float64)
+    num_steps = 5
     result = pgm_lovasz_set(
-        fn, X, num_steps=5, L=1., gap_tol=0.,
+        fn, X, num_steps=num_steps, L=1., gap_tol=0.,
         filter_prefixes=(lambda _: []) if reject_all else None,
     )
     best, continuous, values, filtered, continuous_values, gaps, sets, times, flops, auxiliary, auxiliary_history = result
     torch.testing.assert_close(best, (torch.tensor([0]), torch.tensor([1])))
     torch.testing.assert_close(continuous, torch.tensor([[0., 1.]], dtype=torch.float64))
-    assert values == ([-1.] if is_submodular else [0., -1.])
-    assert continuous_values == pytest.approx([-1.] if is_submodular else [1.7, -1.])
-    assert gaps == ([0.] if is_submodular else [1., 0.])
+    if is_submodular:
+        # Trimming reaches the optimum at initialization and the zero gap stops PGM.
+        assert values == continuous_values == [-1.]
+        assert gaps == [0.]
+    else:
+        # Without known submodularity, PGM records the zero gap and continues.
+        assert values == [0.] + [-1.] * num_steps
+        assert continuous_values == pytest.approx([1.7] + [-1.] * num_steps)
+        assert gaps == [1.] + [0.] * num_steps
     steps = len(values)
     assert filtered == ([float("inf")] * steps if reject_all else values)
     assert len(times) == steps and flops == [0] * steps
@@ -264,25 +271,32 @@ def test_dca_restarts_from_unrestricted_neighbor_outside_set_neighborhood():
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("reject_all", [False, True])
 @pytest.mark.parametrize("L", ["L_bound", "normalize", "polyak"])
-def test_dca_uses_auxiliary_points_for_filtered_lattice_history(batched, reject_all, L):
+@pytest.mark.parametrize("g_is_submodular", [False, True])
+def test_dca_uses_auxiliary_points_for_filtered_lattice_history(batched, reject_all, L, g_is_submodular):
     reduction_map = EneReductionMap(k=3, n=1, device=torch.device("cpu"))
     G = SetFnReduction(lambda x: (-3. * x[:, 0].double().square(), 0), reduction_map)
+    G.is_submodular = g_is_submodular
     H = SetFnReduction(lambda x: (-x[:, 0].double().square(), 0), reduction_map)
     F = SetFnReduction(lambda x: (-2. * x[:, 0].double().square(), 0), reduction_map)
+    num_inner_steps = 2
     result = dca_dsm(
         F, G, H, torch.tensor([[1]]) if batched else torch.tensor([1]),
-        num_outer_steps=2, num_inner_steps=2, inner_solver="pgm", L=L,
+        num_outer_steps=2, num_inner_steps=num_inner_steps, inner_solver="pgm", L=L,
         filter_fn=(lambda chain: []) if reject_all else lambda chain: (chain[:, 0] == 1).nonzero().flatten().tolist(),
         filter_zero=True,
     )
     values, filtered_values, continuous_values, points = result[:4]
     assert values == [-8., -8.] and continuous_values == [-2., -2.]
     assert points.shape == (2, 1) and points.dtype == torch.long
-    assert result[6] == [[], [-8.]]
+    # The inner problem inherits G's submodularity flag and starts with zero gap.
+    inner_values, inner_filtered, _, inner_gaps = result[6:10]
+    inner_count = 1 if g_is_submodular else num_inner_steps + 1
+    assert inner_gaps == [[], [0.] * inner_count]
+    assert inner_values == [[], [-8.] * inner_count]
     if reject_all:
         assert filtered_values == [float("inf"), float("inf")]
-        assert result[7] == [[], [float("inf")]]
+        assert inner_filtered == [[], [float("inf")] * inner_count]
     else:
         assert filtered_values == [-2., -2.]
-        assert result[7] == [[], [-2.]]
+        assert inner_filtered == [[], [-2.] * inner_count]
         torch.testing.assert_close(points, torch.tensor([[1], [1]]))
