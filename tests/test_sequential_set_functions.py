@@ -149,7 +149,9 @@ def test_chain_and_removal_marginals_match_direct_evaluation(cls, offset):
         assert flops == (init_flops + (length - 1) * step_flops if length else 0)
         assert auxiliary is None
 
-    marginals, flops = fn.get_singleton_removal_marginals()
+    with patch.object(fn, "init_state", wraps=fn.init_state) as initialize:
+        marginals, flops = fn.get_singleton_removal_marginals()
+    assert initialize.call_count == 1
     expected, _ = fn.fn.get_singleton_removal_marginals()
     torch.testing.assert_close(marginals, expected)
     assert flops == init_flops + 4 * step_flops
@@ -181,16 +183,18 @@ def test_chain_and_removal_marginals_preserve_objective_dtype(dtype):
 
 
 @pytest.mark.parametrize("cls", [SequentialQuadratic, CachedQuadratic])
-def test_neighbor_queries_use_one_state_and_preserve_S(cls):
+@pytest.mark.parametrize("size", [0, 2, 4])
+def test_neighbor_queries_use_one_state_and_preserve_S(cls, size):
     fn = cls()
-    S = torch.tensor([1, 0]), torch.tensor([1, 0])
+    S = torch.tensor([1, 0, 1, 0])[:size], torch.tensor([1, 0, 0, 1])[:size]
+    original = S[0].clone(), S[1].clone()
     expected, _, _ = fn.eval_batch([fn._neighbor(S, i) for i in range(4)])
     with patch.object(fn, "init_state", wraps=fn.init_state) as initialize:
         values, flops, auxiliary = fn._eval_neighbors(S)
     torch.testing.assert_close(values, expected)
     assert auxiliary is None and initialize.call_count == 1
     assert flops == (18 + 4 * 3 if cls is CachedQuadratic else 11 + 4 * 11)
-    torch.testing.assert_close(S, (torch.tensor([1, 0]), torch.tensor([1, 0])))
+    torch.testing.assert_close(S, original)
 
 
 @pytest.mark.parametrize("query", [False, True])

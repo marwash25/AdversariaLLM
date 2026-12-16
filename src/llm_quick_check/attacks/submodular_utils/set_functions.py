@@ -618,15 +618,20 @@ class SequentialSetFunction(SetFunction):
             flops += step_flops
         return values, flops, None
 
-    def _eval_neighbors(
-        self, S: tuple[Tensor, Tensor], S_neighbors: list[tuple[Tensor, Tensor]] | None = None
-    ) -> tuple[Tensor, int, None]:
-        """Evaluate all additions and removals using a single state anchored at S."""
-        state, flops = self.init_state(S)
+    def _eval_neighbor_marginals(self, S: tuple[Tensor, Tensor]) -> tuple[Tensor, int, Tensor]:
+        """Return the (n, b) matrix of marginals F(S ± (i, j)) - F(S), total flops, and F(S).
 
-        queries = [[self.add_marginal] * self.b for _ in range(self.n)]
-        for i, j in torch.stack(S, dim=1).tolist():
-            queries[i][j] = self.remove_marginal
+        Entry (i, j) is the change in F from removing (i, j) if present or adding it if absent.
+        Flops include initializing the state at S and querying all marginals.
+        """
+        state, flops = self.init_state(S)
+        if S[0].numel() == self.n * self.b:
+            # All moves are removals
+            queries = [[self.remove_marginal] * self.b] * self.n
+        else:
+            queries = [[self.add_marginal] * self.b for _ in range(self.n)]
+            for i, j in torch.stack(S, dim=1).tolist():
+                queries[i][j] = self.remove_marginal
 
         marginals = state.value.new_empty((self.n, self.b))
         for i in range(self.n):
@@ -634,19 +639,20 @@ class SequentialSetFunction(SetFunction):
                 marginal, step_flops = queries[i][j](state, (i, j))
                 marginals[i, j] = marginal
                 flops += step_flops
-        return state.value + marginals.flatten(), flops, None
+        return marginals, flops, state.value
+
+    def _eval_neighbors(
+        self, S: tuple[Tensor, Tensor], S_neighbors: list[tuple[Tensor, Tensor]] | None = None
+    ) -> tuple[Tensor, int, None]:
+        marginals, flops, F_S = self._eval_neighbor_marginals(S)
+        return F_S + marginals.flatten(), flops, None
 
     def _eval_singletons_removal_marginals(self) -> tuple[Tensor, int]:
         r"""Return F(U) - F(U \ {u}), the negative of each remove_marginal."""
         indices = torch.arange(self.n * self.b, device=self.device)
-        full, flops = self.init_state((indices // self.b, indices % self.b))
-        marginals = full.value.new_empty((self.n, self.b))
-        for row in range(self.n):
-            for col in range(self.b):
-                marginal, step_flops = self.remove_marginal(full, (row, col))
-                marginals[row, col] = -marginal
-                flops += step_flops
-        return marginals, flops
+        ground_set = (indices // self.b, indices % self.b)
+        marginals, flops, _ = self._eval_neighbor_marginals(ground_set)
+        return -marginals, flops
 
 
 class LinearCombinationSetFn(LinearCombinationMixin[SetFunction], SetFunction):
