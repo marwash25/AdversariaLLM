@@ -132,7 +132,7 @@ def pgm_lovasz_set(
         tie_break: Determines how ties in the sorting used by Edmonds' greedy algorithm are broken.
         If "random", a new random permutation is drawn at each iteration. If a Tensor of shape (n, b),
         it is used as a fixed tie-breaking order at every iteration. If None, ties are broken by the original order.
-        gap_tol: Stop when duality gap is less than gap_tol.
+        gap_tol: When F_set.is_submodular, stop when duality gap is less than gap_tol. 
         Use only if F_set is submodular, otherwise duality gap is not guaranteed to converge.
         filter_prefixes: Optional callback taking the chain's auxiliary data and returning
         eligible prefix indices for filtered rounding.
@@ -267,7 +267,7 @@ def pgm_lovasz_set(
             flops[iter] += flops_L + flops_trimming
 
         pbar.set_postfix({"Discrete obj value": discrete_obj_values[iter], "Discrete obj value filtered": discrete_obj_values_filtered[iter], "Continuous obj value": continuous_obj_values[iter], "Best discrete obj value": best_discrete_obj, "Duality gap": duality_gaps[iter]})
-        if gap_tol is not None and duality_gaps[iter] <= gap_tol:
+        if F_set.is_submodular and gap_tol is not None and duality_gaps[iter] <= gap_tol:
             logging.info(f"Duality gap {duality_gap:.4f} <= tolerance {gap_tol:.4f} reached after {iter} iterations, stopping.")
             break
 
