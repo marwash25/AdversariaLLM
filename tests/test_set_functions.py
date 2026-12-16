@@ -65,9 +65,10 @@ def test_best_neighbors_match_all_single_bit_flips():
     assert fn.batch_calls == len(fn.table)
 
 
-def test_neighbors_preserve_pair_order_for_unsorted_set():
+@pytest.mark.parametrize("size", [3, 4])
+def test_neighbors_preserve_pair_order_for_unsorted_set(size):
     fn = TableSetFunction()
-    S = torch.tensor([1, 0, 1]), torch.tensor([0, 1, 1])
+    S = torch.tensor([1, 0, 1, 0])[:size], torch.tensor([0, 1, 1, 0])[:size]
     neighbors = []
     fn._eval_neighbors(S, neighbors)
 

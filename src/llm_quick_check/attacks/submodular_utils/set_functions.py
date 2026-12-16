@@ -354,10 +354,8 @@ class SetFunction(ABC):
     def _eval_singletons_removal_marginals(self) -> tuple[Tensor, int]:
         r"""Evaluate F(U) - F(U \ {u}) in one batched call and return values of shape (n, b)."""
         flat_idx = torch.arange(self.n * self.b, device=self.device, dtype=torch.long)
-        rows, cols = flat_idx // self.b, flat_idx % self.b
-        S_batch = [(rows, cols)] + [
-            (rows[flat_idx != u], cols[flat_idx != u]) for u in range(self.n * self.b)
-        ]
+        ground_set = (flat_idx // self.b, flat_idx % self.b)
+        S_batch = [ground_set, *self._build_neighbors(ground_set, canonical_ground_set=True)]
         values, flops, _ = self._eval_batch(S_batch)
         return (values[0] - values[1:]).reshape(self.n, self.b), flops
 
@@ -517,22 +515,33 @@ class SetFunction(ABC):
             auxiliary_data: Optional auxiliary output indexed in the same order as Fvalues.
         """
         if S_neighbors is None:
-            S_neighbors = []
-        if not S_neighbors:
+            S_neighbors = self._build_neighbors(S)
+        elif not S_neighbors: 
+            # Fill the empty list in place to be reused.
+            S_neighbors.extend(self._build_neighbors(S))
+        return self._eval_batch(S_neighbors)
+
+    def _build_neighbors(
+        self, S: tuple[Tensor, Tensor], *, canonical_ground_set: bool = False
+    ) -> list[tuple[Tensor, Tensor]]:
+        """Return the list of neighbors of S in flattened (i, j) order.
+
+        Set canonical_ground_set only when S is the full set with (i, j) at position i * b + j.
+        """
+        if not canonical_ground_set:
             positions: list[list[int | None]] = [[None] * self.b for _ in range(self.n)]
             for position, (i, j) in enumerate(torch.stack(S, dim=1).tolist()):
                 positions[i][j] = position
 
-            # Fill the shared list in place to be reused.
-            for i in range(self.n):
-                for j in range(self.b):
-                    position = positions[i][j]
-                    if position is None:
-                        neighbor = self.add_to_set(S, (i, j))
-                    else:
-                        neighbor = self.remove_from_set(S, (i, j), position=position)
-                    S_neighbors.append(neighbor)
-        return self._eval_batch(S_neighbors)
+        neighbors = []
+        for i in range(self.n):
+            for j in range(self.b):
+                position = i * self.b + j if canonical_ground_set else positions[i][j]
+                if position is None:
+                    neighbors.append(self.add_to_set(S, (i, j)))
+                else:
+                    neighbors.append(self.remove_from_set(S, (i, j), position=position))
+        return neighbors
 
     def _neighbor(self, S: tuple[Tensor, Tensor], idx: int) -> tuple[Tensor, Tensor]:
         """Return a new set with (i, j) removed if present or added if absent, where idx = i * b + j."""
@@ -626,7 +635,7 @@ class SequentialSetFunction(SetFunction):
         """
         state, flops = self.init_state(S)
         if S[0].numel() == self.n * self.b:
-            # All moves are removals
+            # S is the ground set, all moves are removals
             queries = [[self.remove_marginal] * self.b] * self.n
         else:
             queries = [[self.add_marginal] * self.b for _ in range(self.n)]
