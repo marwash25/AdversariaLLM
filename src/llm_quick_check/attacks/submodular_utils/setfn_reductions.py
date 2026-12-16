@@ -7,15 +7,13 @@ import torch
 from typing import Any
 from collections.abc import Callable, Mapping
 from torch import Tensor
-from math import log2, ceil, inf
+from math import log2, ceil
 import logging
 from pathlib import Path
 import time
 from .lattice_functions import CallableLatticeFunction, LatticeFunction
 from .set_functions import SetFunction, assert_valid_set
 
-# TODO: Refactor all submodular_utils to work with general set functions on [n] x [b] and have SetFnReduction handle things
-# specific to the reduction.
 
 class SetToLatticeMap(ABC):
     """Base class for map M: 2^([n] x [b]) -> V^n and its right inverse R: V^n -> 2^([n] x [b]), 
@@ -174,7 +172,7 @@ class SetToLatticeMap(ABC):
     #     x_flat.scatter_add_(0, flat_idx, self.weights[cols])
     #     return x_flat.view(batch_size, self.n)
 
-    def binary2ints(self, X: Tensor) -> Tensor: # TODO: not used anywhere yet, remove if not needed.
+    def binary2ints(self, X: Tensor) -> Tensor:
         """Batched version of map M: 2^([n] x [b]) -> V^n with sets S in [n] x [b] represented
         by binary matrices X in {0,1}^n x b:
 
@@ -257,49 +255,64 @@ class SetFnReduction(SetFunction):
             return x_chain.new_zeros(self.n)
         return x_chain[min_idx - 1]
 
-    def get_best_neighbors(
-        self, x: Tensor, filter_fn: Callable[[Tensor], list[int]] | None = None
-    ) -> tuple[float, Tensor, float, Tensor, int]:
-        """Get the best neighbor of x in V^n for F, i.e., argmin_{i, j} F(x ± weight[j] e_i)
+    def _eval_neighbors(
+        self, S: tuple[Tensor, Tensor], S_neighbors: list[tuple[Tensor, Tensor]] | None = None,
+        *, x: Tensor | None = None,
+    ) -> tuple[Tensor, int, Tensor]:
+        """Evaluate set neighbors via their signed lattice moves in flattened (i, j) order."""
+        present = torch.zeros((self.n, self.b), dtype=torch.bool, device=self.device)
+        present[S] = True
+        if x is None:
+            x = self.map.binary2ints(present.unsqueeze(0))[0]
+        rows = torch.arange(self.n, device=self.device).repeat_interleave(self.b)
+        weights = self.map.weights
+        steps = torch.where(present, -weights, weights).flatten()
+        return self.lattice_fn.eval_neighbors(x, weights, moves=(rows, steps))
 
-        Note this is different than F_set(S ± (i, j)) since some (i, j) that can't be added/removed 
-        from S can be added/removed from x. Neighbors considered here are superset of S neighbors.
-        The best neighbor found might not correspond to a neighbor of S. 
+    def get_best_neighbors(
+        self,
+        S: tuple[Tensor, Tensor],
+        filter_neighbors: Callable[[object | None], list[int]] | None = None,
+        *,
+        set_neighbors_only: bool = True,
+        x: Tensor | None = None,
+    ) -> tuple[
+        tuple[float, tuple[Tensor, Tensor], Tensor],
+        tuple[float, tuple[Tensor, Tensor] | None, Tensor | None],
+        int,
+    ]:
+        """Get the best neighbor of S for F_set(S) = F(M(S)).
 
         Args:
-            x: Tensor of shape (n,).
+            S: Tuple (rows, cols) representing a subset of [n] x [b].
+            filter_neighbors: Optional callback taking x_neighbors and returning
+                eligible row indices in x_neighbors.
+            set_neighbors_only: If True, add each absent element or remove each present
+                element. Row i*b + j corresponds to (i, j), even for repeated weights.
+                If False, consider all distinct feasible x ± weights[j] e_i, ordered
+                as in lattice_fn.eval_neighbors. Some require changing multiple elements of S.
+            x: Optional cached lattice point M(S) of shape (n,).
         Returns:
-            F_best_neighbor: float.
-            best_neighbor: Tensor of shape (n,).
-            F_best_neighbor_filtered: float. Same as F_best_neighbor if filtering is disabled.
-            best_neighbor_filtered: Tensor of shape (n,). Same as best_neighbor if filtering is disabled.
-            flops: flop count, int.
+            unfiltered: (F_min, S_min, x_min). S_min is the actual one-element neighbor
+                in set-only mode and R(x_min) in unrestricted mode.
+            filtered: Same tuple over eligible neighbors, or unfiltered if filtering is
+                disabled. If no neighbor is eligible, return (inf, None, None).
+            flops: Flop count for the distinct lattice neighbors, int.
         """
-        assert x.device == self.device, "x must be on the same device as self.device"
-        Fvalues, flops, x_neighbors = self.lattice_fn.eval_neighbors(x, self.map.weights)
-        if x_neighbors.shape[0] == 0: # never happens with current reductions. Can happen if weights doesn't include 1
-            return inf, x, inf, x, flops
-
-        F_best_neighbor, best_idx = torch.min(Fvalues, dim=0)
-        F_best_neighbor = F_best_neighbor.item()
-        best_neighbor = x_neighbors[best_idx]
-
-        if filter_fn is not None:
-            # drop neighbors whose full prompt tokenization would be unreachable from any input string
-            retain_idx = filter_fn(x_neighbors)
-            if not retain_idx:
-                logging.warning("No neighbors of current x are retained after filtering.")
-                F_best_neighbor_filtered = inf
-                best_neighbor_filtered = torch.empty((self.n,), dtype=torch.long, device=self.device)
-            else:
-                F_best_neighbor_filtered, best_idx_filtered = torch.min(Fvalues[retain_idx], dim=0)
-                F_best_neighbor_filtered = F_best_neighbor_filtered.item()
-                best_neighbor_filtered = x_neighbors[retain_idx][best_idx_filtered]
+        assert_valid_set(S, n=self.n, b=self.b, device=self.device)
+        if set_neighbors_only:
+            values, flops, x_neighbors = self._eval_neighbors(S, x=x)
+            S_neighbor_at = lambda idx: self._neighbor(S, idx)
         else:
-            F_best_neighbor_filtered = F_best_neighbor
-            best_neighbor_filtered = best_neighbor
+            if x is None:
+                x = self.map.set2ints([S])[0]
+            values, flops, x_neighbors = self.lattice_fn.eval_neighbors(x, self.map.weights)
+            S_neighbor_at = lambda idx: self.map.ints2set(x_neighbors[idx:idx + 1])[0]
 
-        return F_best_neighbor, best_neighbor, F_best_neighbor_filtered, best_neighbor_filtered, flops
+        unfiltered, filtered = self._select_best_neighbors(
+            values, x_neighbors, filter_neighbors, S_neighbor_at
+        )
+        return unfiltered, filtered, flops
 
     def hessian_upperbd_at_zero(
         self, save_file: str | Path | None = None,

@@ -49,6 +49,93 @@ def test_batch_auxiliary_defaults_to_none(empty_batch):
     assert flops == 7 * len(sets)
 
 
+def test_best_neighbors_match_all_single_bit_flips():
+    fn = TableSetFunction()
+    bits = 1 << torch.arange(fn.n * fn.b)
+    for mask in range(len(fn.table)):
+        S = (mask & bits).reshape(fn.n, fn.b).nonzero(as_tuple=True)
+        best, filtered, flops = fn.get_best_neighbors(S)
+        value, (rows, cols), auxiliary = best
+        neighbors = mask ^ bits
+        expected_value, idx = fn.table[neighbors].min(dim=0)
+        assert value == expected_value.item()
+        assert (1 << (rows * fn.b + cols)).sum() == neighbors[idx]
+        assert auxiliary is None and filtered is best
+        assert flops == 7 * len(bits)
+    assert fn.batch_calls == len(fn.table)
+
+
+def test_neighbors_preserve_pair_order_for_unsorted_set():
+    fn = TableSetFunction()
+    S = torch.tensor([1, 0, 1]), torch.tensor([0, 1, 1])
+    neighbors = []
+    fn._eval_neighbors(S, neighbors)
+
+    # Removing the first, middle, or last pair must preserve the remaining order.
+    expected = [fn._neighbor(S, idx) for idx in range(fn.n * fn.b)]
+    torch.testing.assert_close(neighbors, expected)
+
+
+def test_best_neighbors_reuse_evaluated_sets_for_both_winners():
+    fn = TableSetFunction()
+    S = torch.tensor([1]), torch.tensor([1])
+    with patch.object(fn, "_eval_batch", wraps=fn._eval_batch) as evaluate:
+        best, filtered, _ = fn.get_best_neighbors(S, lambda _: [2, 3])
+
+    neighbors = evaluate.call_args.args[0]
+    assert best[1] is neighbors[0]
+    assert filtered[1] is neighbors[3]
+
+
+def test_best_neighbors_filter_and_tie_order():
+    fn = ZeroSetFn(2, 3, device=torch.device("cpu"))
+    S = (torch.tensor([1, 0]), torch.tensor([2, 0]))
+
+    def filter_neighbors(auxiliary):
+        assert auxiliary is None
+        return [4, 5]
+
+    best, filtered, _ = fn.get_best_neighbors(S, filter_neighbors)
+    assert best[0] == filtered[0] == 0.
+    torch.testing.assert_close(best[1], (torch.tensor([1]), torch.tensor([2])))
+    torch.testing.assert_close(filtered[1], (torch.tensor([1, 0, 1]), torch.tensor([2, 0, 1])))
+    assert fn.get_best_neighbors(S, lambda _: [])[1] == (float("inf"), None, None)
+
+
+def test_best_neighbors_preserve_distinct_sets_with_the_same_lattice_point():
+    # The first two toggles have the same image but different modular contributions.
+    reduction_map = EneReductionMap(k=5, n=1, device=torch.device("cpu"))
+    reduction = SetFnReduction(lambda x: (-x[:, 0].double(), 7 * len(x)), reduction_map)
+    fn = LinearCombinationSetFn([reduction, ModularSetFn(torch.tensor([[3., 1., 3.]]))], [1., 1.])
+    empty = torch.empty(0, dtype=torch.long)
+
+    def filter_neighbors(points):
+        torch.testing.assert_close(points, torch.tensor([[1], [1], [2]]))
+        return [0, 2]
+
+    best, filtered, flops = fn.get_best_neighbors((empty, empty), filter_neighbors)
+    assert best[0] == 0. and filtered[0] == 1. and flops == 14  # Two distinct lattice points.
+    torch.testing.assert_close(best[1], (torch.tensor([0]), torch.tensor([1])))
+    torch.testing.assert_close(filtered[1], (torch.tensor([0]), torch.tensor([2])))
+    torch.testing.assert_close(best[2], torch.tensor([1]))
+    torch.testing.assert_close(filtered[2], torch.tensor([2]))
+
+
+def test_nested_combinations_share_explicit_neighbors_only_when_needed():
+    first, second = TableSetFunction(), TableSetFunction()
+    modular = ModularSetFn(torch.tensor([[2., -1.], [0., 3.]]))
+    inner = LinearCombinationSetFn([modular, first], [1., 2.])
+    fn = LinearCombinationSetFn([inner, second], [1., -1.])
+    S = torch.tensor([1]), torch.tensor([1])
+    with patch.object(first, "_eval_batch", wraps=first._eval_batch) as evaluate_first, \
+         patch.object(second, "_eval_batch", wraps=second._eval_batch) as evaluate_second, \
+         patch.object(modular, "_neighbor", side_effect=AssertionError("unexpected set construction")):
+        values, flops, _ = fn._eval_neighbors(S)
+    assert evaluate_first.call_args.args[0] is evaluate_second.call_args.args[0]
+    torch.testing.assert_close(values, first.table[[9, 10, 12, 0]] + torch.tensor([5., 2., 3., 0.]))
+    assert flops == 56
+
+
 @pytest.mark.parametrize("map_cls", [EneReductionMap, BinaryRepresentationMap])
 @pytest.mark.parametrize("empty_batch", [False, True])
 def test_reduction_batch_returns_evaluated_lattice_points(map_cls, empty_batch):
@@ -367,15 +454,14 @@ def test_subgradient_order_is_reused_for_cached_rounding_and_filtering():
 
     calls = []
 
-    def filter_prefixes(passed_order, auxiliary_input):
-        assert passed_order is order and auxiliary_input is auxiliary
-        calls.append(passed_order)
+    def filter_prefixes(auxiliary_input):
+        calls.append(auxiliary_input)
         return [2, 3]
 
     unfiltered, filtered = fn.round_lovasz_extension(
         order=order, Fvalues=values, auxiliary_input=auxiliary, filter_prefixes=filter_prefixes,
     )
-    assert fn.batch_calls == 1 and len(calls) == 1
+    assert fn.batch_calls == 1 and calls == [auxiliary]
     assert unfiltered[0] == 0. and unfiltered[1][0].numel() == unfiltered[1][1].numel() == 0
     assert filtered[0] == 3. and filtered[2] is None
     torch.testing.assert_close(filtered[1], (torch.tensor([1, 0]), torch.tensor([0, 0])))

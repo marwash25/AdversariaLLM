@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from math import inf
+from typing import Any
 import logging
 import torch
 from torch import Tensor
@@ -31,7 +32,7 @@ class SetFunction(ABC):
     """Base class for set function F: 2^U -> R, U:= [n] x [b], with input sets represented by paired row and column indices.
 
     Public eval_* methods are wrappers for the private _eval_* methods, with inputs and outputs validated. 
-    Subclasses should implement _eval_batch and can override _eval_chain to provide a more efficient implementation.
+    Subclasses should implement _eval_batch and can override _eval_chain and _eval_neighbors for efficiency.
 
     All public and private evaluators must return float32 or float64 values.
 
@@ -77,13 +78,22 @@ class SetFunction(ABC):
                 torch.cat((cols, cols.new_tensor([col]))))
 
     @staticmethod
-    def remove_from_set(S: tuple[Tensor, Tensor], u: tuple[int, int]) -> tuple[Tensor, Tensor]:
+    def remove_from_set(
+        S: tuple[Tensor, Tensor], u: tuple[int, int], position: int | None = None
+    ) -> tuple[Tensor, Tensor]:
         """Return new row/column tensors for S minus {u}, without modifying S.
 
-        u must belong to S.
+        u must belong to S. If supplied, position is the index of u in the
+        paired row and column tensors of S.
         """
         rows, cols = S
         row, col = u
+        if position is not None:
+            assert (0 <= position < rows.numel() and
+                    rows[position] == row and cols[position] == col), "position must point to u"
+            return (torch.cat((rows[:position], rows[position + 1:])),
+                    torch.cat((cols[:position], cols[position + 1:])))
+
         match = (rows == row) & (cols == col)
         assert match.any(), "u must belong to S"
         return rows[~match], cols[~match]
@@ -250,7 +260,7 @@ class SetFunction(ABC):
         order: tuple[Tensor, Tensor] | None = None,
         Fvalues: Tensor | None = None,
         auxiliary_input: object | None = None,
-        filter_prefixes: Callable[[tuple[Tensor, Tensor], object | None], list[int]] | None = None,
+        filter_prefixes: Callable[[object | None], list[int]] | None = None,
     ) -> tuple[
         tuple[float, tuple[Tensor, Tensor] | None, object | None],
         tuple[float, tuple[Tensor, Tensor] | None, object | None],
@@ -269,7 +279,7 @@ class SetFunction(ABC):
             Fvalues: Optional 1D tensor of length n * b with Fvalues[i] = F(S^{i+1}) (F(emptyset) not included).
             auxiliary_input: Optional subclass-defined cached output from eval_chain, passed to 
                 _round_auxiliary_output.
-            filter_prefixes: Optional callback called once with (order, auxiliary_input).
+            filter_prefixes: Optional callback called once with auxiliary_input.
                 Returns a list of prefix indices in 0... n * b, with zero representing the empty set.
                 An empty result retains none; no callback retains all prefixes.
         Returns:
@@ -284,7 +294,6 @@ class SetFunction(ABC):
             _, order, Fvalues, _, auxiliary_input = self.subgradient_lovasz_extension(X)
 
         rows, cols = order
-        eligible_prefixes = filter_prefixes(order, auxiliary_input) if filter_prefixes is not None else None
         values = torch.cat([Fvalues.new_zeros(1), Fvalues])
 
         def select(eligible_prefixes=None):
@@ -302,7 +311,7 @@ class SetFunction(ABC):
             return F_min, S_min, auxiliary_output
 
         unfiltered = select()
-        filtered = unfiltered if eligible_prefixes is None else select(eligible_prefixes)
+        filtered = unfiltered if filter_prefixes is None else select(filter_prefixes(auxiliary_input))
         return unfiltered, filtered
 
     def _round_auxiliary_output(self, min_idx: int, auxiliary_input: object | None) -> object | None:
@@ -426,8 +435,110 @@ class SetFunction(ABC):
         cols = torch.stack([cols_v1, cols_v2], dim=0)
         return pair_vals, rows, cols, flops
 
-    # TODO: if we refactor DCA to accept any set function, add eval_neighbors
-    # and get_best_neighbors methods in this class, otherwise not needed
+    def get_best_neighbors(
+        self,
+        S: tuple[Tensor, Tensor],
+        filter_neighbors: Callable[[object | None], list[int]] | None = None,
+    ) -> tuple[
+        tuple[float, tuple[Tensor, Tensor], object | None],
+        tuple[float, tuple[Tensor, Tensor] | None, object | None],
+        int,
+    ]:
+        """Get the best neighbor of S for F, i.e., argmin_{i, j} F(S ± (i, j))
+
+        For each (i, j) in [n] x [b], if (i, j) is not in S, add it to S, otherwise remove
+        it. This gives exactly n * b distinct neighbors.
+
+        Args:
+            S: Tuple (rows, cols) of 1D long tensors representing a subset of [n] x [b].
+            filter_neighbors: Optional callback taking auxiliary_data and returning
+                eligible neighbor indices. Index i * b + j corresponds to adding or
+                removing (i, j).
+        Returns:
+            unfiltered: (F_min, S_min, auxiliary_output) over all neighbors. Ties select
+                the smallest index. auxiliary_output is the entry of auxiliary_data
+                for S_min, or None if unavailable.
+            filtered: Same tuple over eligible neighbors, with ties broken in filter order.
+                Same as unfiltered if filtering is disabled. If no neighbor is eligible,
+                return (inf, None, None).
+            flops: Flop count for evaluating all neighbors, int.
+        """
+        assert_valid_set(S, n=self.n, b=self.b, device=self.device)
+        S_neighbors = []
+        values, flops, auxiliary_data = self._eval_neighbors(S, S_neighbors)
+        assert values.dtype in (torch.float32, torch.float64), "_eval_neighbors must return float32 or float64 values"
+        assert values.shape == (self.n * self.b,), "_eval_neighbors must return values for all n * b distinct neighbors"
+        S_neighbor_at = lambda idx: S_neighbors[idx] if S_neighbors else self._neighbor(S, idx)
+        unfiltered, filtered = self._select_best_neighbors(
+            values, auxiliary_data, filter_neighbors, S_neighbor_at
+        )
+        return unfiltered, filtered, flops
+
+    @staticmethod
+    def _select_best_neighbors(
+        values: Tensor,
+        auxiliary_data: Any | None,
+        filter_neighbors: Callable[[object | None], list[int]] | None,
+        neighbor_at: Callable[[int], tuple[Tensor, Tensor]],
+    ):
+        """Select both minima and retrieve the winning sets by index."""
+        def select(eligible_indices=None):
+            eligible_values = values if eligible_indices is None else values[eligible_indices]
+            if eligible_values.numel() == 0:
+                logging.warning("No neighbors of current S are retained after filtering.")
+                return inf, None, None
+            F_min, min_idx = eligible_values.min(dim=0)
+            min_idx = min_idx.item() if eligible_indices is None else eligible_indices[min_idx.item()]
+            auxiliary_output = None if auxiliary_data is None else auxiliary_data[min_idx]
+            return F_min.item(), neighbor_at(min_idx), auxiliary_output
+
+        unfiltered = select()
+        filtered = unfiltered if filter_neighbors is None else select(filter_neighbors(auxiliary_data))
+        return unfiltered, filtered
+
+    def _eval_neighbors(
+        self, S: tuple[Tensor, Tensor], S_neighbors: list[tuple[Tensor, Tensor]] | None = None
+    ) -> tuple[Tensor, int, Any | None]:
+        r"""Evaluate F on the n * b distinct neighbors S ± (i, j) for all (i, j) in [n] x [b]
+        in one batch.
+
+        Args:
+            S: Validated set represented by (rows, cols).
+            S_neighbors: Optional list of the n * b neighbors of S in flattened (i, j)
+                order, each represented by (rows, cols). If None, construct a new list.
+                Fill an empty list in place or use a populated list as supplied.
+        Returns:
+            Fvalues: Tensor of shape (n * b,). For u = (i, j),
+                Fvalues[i * b + j] = F(S ∪ {u}) if u is absent from S,
+                                     F(S \ {u}) if u is present in S.
+            flops: Flop count, int.
+            auxiliary_data: Optional auxiliary output indexed in the same order as Fvalues.
+        """
+        if S_neighbors is None:
+            S_neighbors = []
+        if not S_neighbors:
+            positions: list[list[int | None]] = [[None] * self.b for _ in range(self.n)]
+            for position, (i, j) in enumerate(torch.stack(S, dim=1).tolist()):
+                positions[i][j] = position
+
+            # Fill the shared list in place to be reused.
+            for i in range(self.n):
+                for j in range(self.b):
+                    position = positions[i][j]
+                    if position is None:
+                        neighbor = self.add_to_set(S, (i, j))
+                    else:
+                        neighbor = self.remove_from_set(S, (i, j), position=position)
+                    S_neighbors.append(neighbor)
+        return self._eval_batch(S_neighbors)
+
+    def _neighbor(self, S: tuple[Tensor, Tensor], idx: int) -> tuple[Tensor, Tensor]:
+        """Return a new set with (i, j) removed if present or added if absent, where idx = i * b + j."""
+        rows, cols = S
+        i, j = divmod(idx, self.b)
+        if ((rows == i) & (cols == j)).any():
+            return self.remove_from_set(S, (i, j))
+        return self.add_to_set(S, (i, j))
 
 
 @dataclass
@@ -447,7 +558,7 @@ class SequentialSetFunction(SetFunction):
 
     Override add_marginal/remove_marginal for a more efficient implentation,
     and init_state and add/remove to initialize and maintain any objective cache.
-    _eval_chain and _eval_singletons_removal_marginals use these methods;
+    _eval_chain, _eval_neighbors and _eval_singletons_removal_marginals use these methods;
     subclasses can also override them for a more efficient implentation.
     """
 
@@ -504,6 +615,24 @@ class SequentialSetFunction(SetFunction):
             values[i] = state.value
             flops += step_flops
         return values, flops, None
+
+    def _eval_neighbors(
+        self, S: tuple[Tensor, Tensor], S_neighbors: list[tuple[Tensor, Tensor]] | None = None
+    ) -> tuple[Tensor, int, None]:
+        """Evaluate all additions and removals using a single state anchored at S."""
+        state, flops = self.init_state(S)
+
+        queries = [[self.add_marginal] * self.b for _ in range(self.n)]
+        for i, j in torch.stack(S, dim=1).tolist():
+            queries[i][j] = self.remove_marginal
+
+        marginals = state.value.new_empty((self.n, self.b))
+        for i in range(self.n):
+            for j in range(self.b):
+                marginal, step_flops = queries[i][j](state, (i, j))
+                marginals[i, j] = marginal
+                flops += step_flops
+        return state.value + marginals.flatten(), flops, None
 
     def _eval_singletons_removal_marginals(self) -> tuple[Tensor, int]:
         r"""Return F(U) - F(U \ {u}), the negative of each remove_marginal."""
@@ -614,6 +743,16 @@ class LinearCombinationSetFn(LinearCombinationMixin[SetFunction], SetFunction):
         # this can be avoided by using SetFnReduction(LinearCombinationLatticeFn(...), ...)
         return self._eval_linear_comb_with_auxiliary(
             lambda F, _: F._eval_chain(order), share_auxiliary=False
+        )
+
+    def _eval_neighbors(
+        self, S: tuple[Tensor, Tensor], S_neighbors: list[tuple[Tensor, Tensor]] | None = None
+    ) -> tuple[Tensor, int, object | None]:
+        """Combine values in set order, sharing explicit neighbors only when needed."""
+        if S_neighbors is None:
+            S_neighbors = []
+        return self._eval_linear_comb_with_auxiliary(
+            lambda F, _: F._eval_neighbors(S, S_neighbors), share_auxiliary=False
         )
 
     def _round_auxiliary_output(self, min_idx: int, auxiliary_input: object | None) -> object | None:

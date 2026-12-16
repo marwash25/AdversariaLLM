@@ -101,27 +101,37 @@ def test_set_evaluation_paths_return_float64(kind):
         assert values.dtype == torch.float64
 
 
-def test_callable_and_combinations_reject_low_precision_components():
-    bad_lattice = CallableLatticeFunction(2, 1, lambda x: (x.float().sum(dim=1), 0))
+def test_float32_neighbors_preserve_precision_and_combinations_require_float64():
+    lattice = CallableLatticeFunction(2, 1, lambda x: (x.float().sum(dim=1), 0))
     good_lattice = make_zero_lattice_fn(2, 1)
+    point = torch.tensor([1])
+    assert lattice.eval_single(point)[0].dtype == torch.float32
+    assert lattice.eval_neighbors(point, torch.tensor([1]))[0].dtype == torch.float32
+    low_precision = CallableLatticeFunction(2, 1, lambda x: (x.half().sum(dim=1), 0))
+    with pytest.raises(AssertionError, match="float32 or float64"):
+        low_precision.eval_single(point)
     with pytest.raises(AssertionError, match="float64"):
-        bad_lattice._eval_batch(torch.ones((1, 1), dtype=torch.long))
-    with pytest.raises(AssertionError, match="float64"):
-        LinearCombinationLatticeFn([good_lattice, bad_lattice], [1., 1.]).eval_single(torch.tensor([1]))
+        LinearCombinationLatticeFn([good_lattice, lattice], [1., 1.]).eval_single(point)
 
-    class Float32SetFunction(SetFunction):
-        def _eval_batch(self, sets):
-            return torch.ones(len(sets), dtype=torch.float32), 0, None
-
-    bad_set = Float32SetFunction(1, 1, torch.device("cpu"))
+    reduction = SetFnReduction(lattice, EneReductionMap(2, 1, torch.device("cpu")))
     good_set = ModularSetFn(torch.ones(1, 1))
-    point = (torch.tensor([0]), torch.tensor([0]))
-    with pytest.raises(AssertionError, match="float64"):
-        bad_set.eval_single(point)
+    S = (torch.tensor([0]), torch.tensor([0]))
+    assert reduction.eval_single(S)[0].dtype == torch.float32
+    assert reduction._eval_neighbors(S)[0].dtype == torch.float32
+
+    class HalfPrecisionSetFunction(SetFunction):
+        def _eval_batch(self, sets):
+            return torch.ones(len(sets), dtype=torch.float16), 0, None
+
+    low_precision_set = HalfPrecisionSetFunction(1, 1, torch.device("cpu"))
+    for evaluate in (low_precision_set.eval_single, low_precision_set.get_best_neighbors):
+        with pytest.raises(AssertionError, match="float32 or float64"):
+            evaluate(S)
+
     # The mixin must reject the component even though the sum would promote to double.
-    for evaluate in ("eval_single", "eval_chain"):
+    for evaluate in ("eval_single", "eval_chain", "get_best_neighbors"):
         with pytest.raises(AssertionError, match="float64"):
-            getattr(LinearCombinationSetFn([good_set, bad_set], [1., 1.]), evaluate)(point)
+            getattr(LinearCombinationSetFn([good_set, reduction], [1., 1.]), evaluate)(S)
 
 
 @pytest.mark.parametrize("binary", [False, True])
