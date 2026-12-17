@@ -569,8 +569,8 @@ class SequentialSetFunction(SetFunction):
 
     Override add_marginal/remove_marginal for a more efficient implentation,
     and init_state and add/remove to initialize and maintain any objective cache.
-    _eval_chain, _eval_neighbors and _eval_singletons_removal_marginals use these methods;
-    subclasses can also override them for a more efficient implentation.
+    _eval_chain, _eval_neighbor_marginals and _eval_singletons_removal_marginals 
+    use these methods; override them for a more efficient implentation.
     """
 
     def init_state(self, S: tuple[Tensor, Tensor]) -> tuple[SetFunctionState, int]:

@@ -241,7 +241,17 @@ def test_instances_incremental_moves_match_all_subset_differences(kind, shape, d
     indicators = ((torch.arange(1 << size)[:, None] >> torch.arange(size)) & 1).bool()
     sets = [mask.reshape(n, b).nonzero(as_tuple=True) for mask in indicators]
     values, _, _ = fn.eval_batch(sets)
+    bits = 1 << torch.arange(size)
     for mask, S in enumerate(sets):
+        expected_neighbors = values[mask ^ bits]
+        marginals, flops, F_S = fn._eval_neighbor_marginals(S)
+        torch.testing.assert_close(F_S, values[mask])
+        torch.testing.assert_close(marginals, (expected_neighbors - values[mask]).reshape(n, b))
+        assert flops == 0
+        neighbors, flops, auxiliary = fn._eval_neighbors(S)
+        torch.testing.assert_close(neighbors, expected_neighbors)
+        assert flops == 0 and auxiliary is None
+
         state, _ = fn.init_state(S)
         assert state.cache is None
         for idx in range(size):
@@ -285,3 +295,5 @@ def test_quadratic_marginals_preserve_diagonal_when_interactions_cancel():
     full, _ = fn.init_state((torch.tensor([0, 0, 0]), torch.tensor([0, 1, 2])))
     assert fn.add_marginal(partial, (0, 0))[0].item() == 1.
     assert fn.remove_marginal(full, (0, 0))[0].item() == -1.
+    assert fn._eval_neighbor_marginals(partial.S)[0][0, 0].item() == 1.
+    assert fn._eval_neighbor_marginals(full.S)[0][0, 0].item() == -1.
