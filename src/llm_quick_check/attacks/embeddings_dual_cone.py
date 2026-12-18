@@ -93,7 +93,9 @@ def _embeddings_pca(embedding_matrix: Tensor) -> tuple[Tensor, Tensor, float, Te
 
     return w, perm, min_gap, sorted_proj
 
-def _randomly_permute_embeddings(embedding_matrix: Tensor, num_samples: int = 1) -> tuple[Tensor, Tensor, float, Tensor]:
+def _randomly_permute_embeddings(
+    embedding_matrix: Tensor, generator: torch.Generator, num_samples: int = 1
+) -> tuple[Tensor, Tensor, float, Tensor]:
     """
     Sample num_samples random unit vectors w. Return one with the largest minimum gap between adjacent embedding projections on w,
     and the corresponding permutation that sorts the projections in non-decreasing order.
@@ -112,7 +114,7 @@ def _randomly_permute_embeddings(embedding_matrix: Tensor, num_samples: int = 1)
     best_min_gap = -inf
 
     for i in range(num_samples):
-        w = torch.randn(d, dtype=torch.float64, device=embedding_matrix.device)
+        w = torch.randn(d, dtype=torch.float64, device=embedding_matrix.device, generator=generator)
         w = w / w.norm()
         min_gap, perm, sorted_proj, _ = _projections_min_gap(embedding_matrix, w)
         if min_gap > best_min_gap:
@@ -663,9 +665,10 @@ def _find_embeddings_dual_cone_w(
     # assert n_unique_rows == k, (f"Embedding matrix has {k - n_unique_rows} duplicate row(s).")
 
     if init_w == "random":
-        torch.manual_seed(seed) # reset seed to ensure reproducibility of resulting w, perm
+        # Keep the optimizer's RNG state the same whether w is computed or loaded from cache.
+        generator = torch.Generator(device=embedding_matrix.device).manual_seed(seed)
         #TODO: run solver with different random initializations and pick the best final solution
-        w, perm, min_gap, sorted_embedding_projections = _randomly_permute_embeddings(embedding_matrix)
+        w, perm, min_gap, sorted_embedding_projections = _randomly_permute_embeddings(embedding_matrix, generator)
     elif init_w == "pca":
         w, perm, min_gap, sorted_embedding_projections = _embeddings_pca(embedding_matrix)
     else:

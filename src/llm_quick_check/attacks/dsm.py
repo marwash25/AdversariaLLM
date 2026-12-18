@@ -56,7 +56,6 @@ class DCAConfig:
     hessian_upperbd: float | Literal["hessian_upperbd_at_zero"] = "hessian_upperbd_at_zero"
     dsm_cache_dir: str = str(Path(__file__).resolve().parent / "dsm_cache")
     overwrite_cache: bool = True
-    seed_w: int = 0
     outer_tol: float = 1e-5
     inner_gap_tol: float = 1e-4
     num_outer_steps: int = 2
@@ -102,6 +101,8 @@ class DSMConfig:
     allow_non_ascii: bool = False
     allow_special: bool = False
     filter_ids: bool = True
+    random_vocab_order: bool = False
+    vocab_order_seed: int = 42
 
 @dataclass
 class DSMAttackStepResult(AttackStepResult):
@@ -272,11 +273,11 @@ class DSMAttack(Attack):
                 "init_w": dual_cone_config.init_w,
                 "solver": dual_cone_config.solver,
                 "solver_config": dual_cone_config.solver_config,
-                "seed": dca_config.seed_w,
+                "seed": self.config.vocab_order_seed,
             }
             fingerprint = make_fingerprint(find_w_kwargs)
             fp_hash = fingerprint_hash8(fingerprint)
-            save_path = Path(dca_config.dsm_cache_dir) / model_name_safe / f"embeddings_dual_cone_w_seedw{dca_config.seed_w}_fp{fp_hash}.pt"
+            save_path = Path(dca_config.dsm_cache_dir) / model_name_safe / f"embeddings_dual_cone_w_seedw{self.config.vocab_order_seed}_fp{fp_hash}.pt"
 
             cache = None
             if not dca_config.overwrite_cache:
@@ -300,9 +301,14 @@ class DSMAttack(Attack):
                 self._sorted_embedding_projections = _sorted_valid_projections(model, self.valid_token_ids, self._embeddings_perm, self._embeddings_dual_cone_w)
         else:
             # TODO: test if PGM performs better with DCA's optimized embedding permutation.
-            # define identity embedding permutation for PGM, double greedy, and DCA with hessian_upperbd <= 0 or set decomposition.
-            self._embeddings_perm  = torch.arange(self.valid_vocab_size, device=model.device)
-            self._embeddings_inv_perm = torch.arange(self.valid_vocab_size, device=model.device)
+            if self.config.random_vocab_order:
+                # Keep the optimizer's random draws independent of the embedding order.
+                generator = torch.Generator(device=model.device).manual_seed(self.config.vocab_order_seed)
+                self._embeddings_perm = torch.randperm(self.valid_vocab_size, device=model.device, generator=generator)
+                self._embeddings_inv_perm = self._embeddings_perm.argsort()
+            else:
+                self._embeddings_perm = torch.arange(self.valid_vocab_size, device=model.device)
+                self._embeddings_inv_perm = torch.arange(self.valid_vocab_size, device=model.device)
             self._sorted_embedding_projections = None
 
 

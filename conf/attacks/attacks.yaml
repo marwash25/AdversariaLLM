@@ -396,6 +396,8 @@ dsm:
   # "x x x x x x x x x x x x x x x x x x x x" # all tested tokenizers convert this to exactly 20 tokens
   lm_reg_weight: 0.0
   optimizer: "pgm" # "pgm", "dca", or "double_greedy"
+  random_vocab_order: False # Shuffle valid embeddings.
+  vocab_order_seed: 42 # Used for the shuffle or random initialization of the dual-cone direction w.
   pgm_config:
     num_steps: 3200
     L: "normalize" # "L_bound" or "normalize" or "polyak" or float
@@ -425,7 +427,6 @@ dsm:
     hessian_upperbd: "hessian_upperbd_at_zero" #0.51898 # "hessian_upperbd_at_zero" or float value. DCA reduces to its submodular minimization inner solver if hessian_upperbd <= 0.
     dsm_cache_dir: ${root_dir}/src/llm_quick_check/attacks/dsm_cache # place to store cached embeddings_dual_cone_w and hessian_upperbd_at_zero
     overwrite_cache: False # overwrite embeddings_dual_cone_w and hessian_upperbd_at_zero caches
-    seed_w: 0
     outer_tol: 1e-5
     inner_gap_tol: 1e-4
     num_outer_steps: 2
