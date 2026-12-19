@@ -433,6 +433,7 @@ dsm:
     num_inner_steps: 500
     inner_solver: "pgm"
     L: "L_bound" # "L_bound" or "normalize" or "polyak"
+    reset_step_size: True # Set to false to continue PGM step-size decay across DCA iterations.
     tie_break: null # "random" or null
   allow_non_ascii: False
   allow_special: False

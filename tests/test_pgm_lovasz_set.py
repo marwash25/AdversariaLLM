@@ -1,5 +1,6 @@
 """Focused checks for generic PGM, cached auxiliary points, and DCA integration."""
 
+from math import sqrt
 from unittest.mock import patch
 
 import pytest
@@ -42,6 +43,22 @@ def test_trimming_preserves_zero_marginals_and_updates_input():
     torch.testing.assert_close(X, torch.tensor([[1., 0.4], [0., 1.]], dtype=torch.float64))
     assert X is X_init
     assert flops == 0
+
+
+@pytest.mark.parametrize("L", [2., "L_bound", "normalize", "polyak"])
+def test_pgm_step_offset_keeps_dual_averaging_local(L):
+    # f(x) = -x has constant subgradient -1 and exact dual bound -1.
+    fn = ModularSetFn(torch.tensor([[-1.]]))
+    result = pgm_lovasz_set(
+        fn, torch.zeros(1, 1), num_steps=2, L=L, enable_trimming=False, step_offset=3,
+    )
+    if L == "polyak":
+        expected = [0., -1., -1.]
+    else:
+        scale = 1 / L if isinstance(L, float) else 1.
+        expected = [0., -scale / sqrt(4), -scale * (1 / sqrt(4) + 1 / sqrt(5))]
+    assert result[4] == pytest.approx(expected)
+    assert result[5] == [0., 0., 0.]
 
 
 @pytest.mark.parametrize("enable_trimming", [False, True])
@@ -246,6 +263,28 @@ def test_reduction_accepts_one_element_continuous_warm_start():
         result = pgm_lovasz_set(fn, X, num_steps=0, L=1.)
     torch.testing.assert_close(result[1], X)
     assert result[4] == [-0.25]
+
+
+@pytest.mark.parametrize("reset_step_size", [True, False])
+def test_dca_step_size_counts_actual_updates_after_early_stopping(reset_step_size):
+    mapping = EneReductionMap(k=2, n=4, device=torch.device("cpu"))
+
+    def objective(x):
+        return ((x[:, 0] - x[:, 1]).abs() + x[:, 2] - x[:, 3]).double(), 0
+
+    F = SetFnReduction(objective, mapping)
+    F.is_submodular = True
+    H = ModularSetFn(torch.zeros(4, 1))
+    result = dca_dsm(
+        F, F, H, torch.tensor([1, 0, 1, 0]), num_outer_steps=2, num_inner_steps=5,
+        inner_solver="pgm", L="normalize", inner_gap_tol=0., reset_step_size=reset_step_size,
+    )
+    # Both solves close the gap after one update. The second starts at (0, 1, 0, 1)
+    # and moves to (eta, 1 - eta, 0, 1), with a fresh dual average.
+    inner_values, inner_gaps = result[8:10]
+    assert inner_gaps == [[], [2., 0.], [1., 0.]]
+    eta = 1. if reset_step_size else 1 / sqrt(2)
+    assert inner_values[2] == pytest.approx([0., abs(2 * eta - 1) - 1])
 
 
 def test_dca_restarts_from_unrestricted_neighbor_outside_set_neighborhood():

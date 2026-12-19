@@ -63,6 +63,7 @@ class DCAConfig:
     inner_solver: Literal["pgm"] = "pgm"
     L: Literal["L_bound", "normalize", "polyak"] = "L_bound"
     tie_break: Literal["random"] | None = None
+    reset_step_size: bool = True
     # TODO: might want to also try using random tie breaking in PGM when used as inner solver, can potentially speed it up?
 
 
@@ -527,6 +528,7 @@ class DSMAttack(Attack):
                 inner_gap_tol=dca_config.inner_gap_tol,
                 tie_break=dca_config.tie_break,
                 L=dca_config.L,
+                reset_step_size=dca_config.reset_step_size,
                 filter_fn=filter_fn,
                 filter_zero=filter_zero,
             )

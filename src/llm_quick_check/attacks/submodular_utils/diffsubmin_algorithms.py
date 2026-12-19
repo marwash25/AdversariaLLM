@@ -112,6 +112,7 @@ def pgm_lovasz_set(
     gap_tol: float | None = None,
     filter_prefixes: Callable[[object | None], list[int]] | None = None,
     enable_trimming: bool = True,
+    step_offset: int = 0,
 ):
     """Apply projected subgradient method (PGM) to the problem min_{X in [0,1]^n x b} f_L(X)
     where f_L is the Lovasz extension of a normalized set function F_set: 2^([n] x [b]) -> R.
@@ -125,7 +126,7 @@ def pgm_lovasz_set(
         X_init: Initial solution in [0,1]^(n x b), Tensor of shape (n, b).
         num_steps: Maximum number of optimization steps.
         L: Positive float or one of "L_bound", "normalize", "polyak". Determines the step size eta.
-        If a float, it is used as the Lipschitz constant of f_L, with eta = D / (L sqrt(t+1)) and D = sqrt(n b).
+        If a float, it is used as the Lipschitz constant of f_L, with eta = D / (L sqrt(step_offset + t + 1)) and D = sqrt(n b).
         If 'L_bound', compute L with F_set.lovasz_L_bound().
         If 'normalize', normalize the subgradient (L = ||s||).
         If 'polyak', use the Polyak step size eta = (f_L(X^t) - best dual value) / ||s||^2.
@@ -138,6 +139,8 @@ def pgm_lovasz_set(
         eligible prefix indices for filtered rounding.
         enable_trimming: Trim the ground set before optimization when F_set.is_submodular
         is True. Defaults to True; ignored for functions not known to be submodular.
+        step_offset: Number of previous updates to count in the step-size schedule.
+        Dual averaging starts fresh on each call. Polyak steps ignore this offset.
 
     Returns:
         best_discrete_sol: Tuple (rows, cols) of long tensors, the unfiltered set with the lowest
@@ -273,6 +276,7 @@ def pgm_lovasz_set(
 
         time_start = time.time()
         if iter < num_steps: # no update in last iteration
+            step_number = step_offset + iter + 1
             if polyak or normalize:
                 subgradient_norm = subgradient.norm().item()
                 if subgradient_norm < 1e-12:
@@ -284,9 +288,9 @@ def pgm_lovasz_set(
                     max_dual_value = max(max_dual_value, dual_value)
                     eta = (continuous_obj_values[iter] - max_dual_value) / max(subgradient_norm, 1e-12)**2
                 else:
-                    eta = D / (max(subgradient_norm, 1e-12) * sqrt(iter + 1))
+                    eta = D / (max(subgradient_norm, 1e-12) * sqrt(step_number))
             else:
-                eta = D / (L * sqrt(iter + 1))
+                eta = D / (L * sqrt(step_number))
 
             X = X - eta * subgradient
             X = torch.clamp(X, min=0, max=1)
@@ -318,6 +322,7 @@ def dca_dsm(
     L: Literal["L_bound", "normalize", "polyak"] = "L_bound",
     filter_fn: Callable[[Tensor], list[int]] | None = None,
     filter_zero: bool = False,
+    reset_step_size: bool = True,
 ):
     """
     Implement the difference of convex algorithm (DCA) variant from El Halabi et al. 2023 (Algorithm 2)
@@ -355,6 +360,8 @@ def dca_dsm(
         'normalize' normalizes subgradients, and 'polyak' uses the Polyak step size.
         filter_fn: Optional callback returning retained lattice-point indices.
         filter_zero: Whether to exclude zero from filtered rounding and neighbor search.
+        reset_step_size: Restart PGM's step-size schedule at each outer iteration.
+        If False, count all PGM updates across all outer iterations.
 
     Returns:
         discrete_obj_values: List of T floats, discrete objective values F(x^t) for each outer step t, where x^t
@@ -407,6 +414,7 @@ def dca_dsm(
 
     # no need to compute initial obj value, it will be computed in first inner iteration
     initialization_time = time.time() - time_start
+    step_offset = 0
 
     for iter in trange(num_outer_steps, file=sys.stdout):
         result_idx = iter + 1
@@ -424,7 +432,11 @@ def dca_dsm(
                 pgm_lovasz_set(
                     F_set_upperbd, X, num_inner_steps, L, tie_break=tie_breaker,
                     gap_tol=inner_gap_tol, filter_prefixes=filter_prefixes, enable_trimming=False,
+                    step_offset=step_offset,
                 )
+            if not reset_step_size:
+                # PGM results includes the initial evaluation before the first update.
+                step_offset += len(inner_continuous_values[result_idx]) - 1
 
             prev_cont_value = inner_continuous_values[result_idx][0] # f_L_upperbd(X) = g_L(X) - <subgrad_H, X> = g_L(X) - h_L(X) = f_L(X)
             # X.float() is needed to avoid assertion being triggered due to difference between batched and single cross entropy loss evaluations,
