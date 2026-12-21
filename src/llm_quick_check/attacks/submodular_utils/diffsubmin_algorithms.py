@@ -517,8 +517,14 @@ def dca_dsm(
             flops[result_idx] += flops_local_search
 
             if F_best_neighbor < F_round:
-                logging.info(f"DCA converged after {result_idx} outer steps but not to a local min, restarting from best neighbor "
-                             f"with discrete obj value {F_best_neighbor:.4f} and discrete obj value filtered {F_best_neighbor_filtered:.4f}.")
+                restart_message = (
+                    f"DCA converged after {result_idx} outer steps but not to a local min, restarting"
+                    if outer_tol != inf else "Restarting"
+                )
+                logging.info(
+                    f"{restart_message} from best neighbor with discrete obj value {F_best_neighbor:.4f} "
+                    f"and discrete obj value filtered {F_best_neighbor_filtered:.4f}."
+                )
                 X = torch.zeros_like(X, dtype=torch.long)
                 X[S_best_neighbor] = 1
                 discrete_obj_values[result_idx] = F_best_neighbor
@@ -529,8 +535,11 @@ def dca_dsm(
                 continuous_obj_values[result_idx] = F_best_neighbor 
 
             else:
-                logging.info(f"DCA converged after {result_idx} outer steps to a local min, stopping.")
-                break
+                if outer_tol != inf:
+                    logging.info(f"DCA converged after {result_idx} outer steps to a local min, stopping.")
+                    break
+                else:
+                    logging.info(f"DCA solution at outer step {result_idx} is a local min, continuing from it.")
 
         time_start = time.time()
 
