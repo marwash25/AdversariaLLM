@@ -550,6 +550,10 @@ class DSMAttack(Attack):
         losses = [val + loss_0.item() for val in discrete_obj_values_filtered]
         unfiltered_losses = [val + loss_0.item() for val in discrete_obj_values]
         continuous_losses = [val + loss_0.item() if val is not None else None for val in continuous_obj_values]
+        if self.config.optimizer == "dca":
+            inner_discrete_values = [[val + loss_0.item() for val in values] for values in inner_discrete_values]
+            inner_discrete_values_filtered = [[val + loss_0.item() for val in values] for values in inner_discrete_values_filtered]
+            inner_continuous_values = [[val + loss_0.item() for val in values] for values in inner_continuous_values]
 
         if valid_idx:
             best_sol_idx_filtered = min(range(len(valid_idx)), key=lambda i: discrete_obj_values_filtered[valid_idx[i]])
@@ -614,8 +618,8 @@ class DSMAttack(Attack):
         # Plot pgm/double_greedy objective values, with duality gaps for PGM (including DCA inner solves).
         if self.config.optimizer in ("pgm", "double_greedy"):
             plot_optimizer_curves(
-                discrete_obj_values, discrete_obj_values_filtered, continuous_obj_values,
-                duality_gaps, loss_0.item(), optimizer=self.config.optimizer,
+                unfiltered_losses, losses, continuous_losses,
+                duality_gaps, optimizer=self.config.optimizer,
             )
         elif self.config.optimizer == "dca":
             for i in range(1, len(inner_discrete_values)): # initial step does not run pgm
@@ -624,7 +628,6 @@ class DSMAttack(Attack):
                     inner_discrete_values_filtered[i],
                     inner_continuous_values[i],
                     inner_duality_gaps[i],
-                    loss_0.item(),
                     outer_step=i,
                 )
 
@@ -803,11 +806,10 @@ class DSMAttack(Attack):
 
         return parts, attack_conversation
 
-def plot_optimizer_curves(discrete_obj_values, discrete_obj_values_filtered, continuous_obj_values, duality_gaps, loss_0=0.0, outer_step=None, optimizer="pgm"):
+def plot_optimizer_curves(discrete_obj_values, discrete_obj_values_filtered, continuous_obj_values, duality_gaps, outer_step=None, optimizer="pgm"):
     # figure will be saved in Hydra run directory ${root_dir}/multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}/
+    # objective values are expected to already include loss_0
 
-    discrete_obj_values = [val + loss_0 for val in discrete_obj_values]
-    discrete_obj_values_filtered = [val + loss_0 for val in discrete_obj_values_filtered]
     steps_axis = range(len(discrete_obj_values))
     if optimizer == "pgm":
         fig, (ax_obj, ax_gap) = plt.subplots(2, 1, figsize=(8, 6), sharex=True)
@@ -816,7 +818,6 @@ def plot_optimizer_curves(discrete_obj_values, discrete_obj_values_filtered, con
     ax_obj.plot(steps_axis, discrete_obj_values, label=r"Discrete $F(x^t)$", marker="o", ms=3)
     ax_obj.plot(steps_axis, discrete_obj_values_filtered, label=r"Filtered Discrete $F(\tilde{x}^t)$", marker="x", ms=3)
     if optimizer == "pgm":
-        continuous_obj_values = [val + loss_0 for val in continuous_obj_values]
         ax_obj.plot(steps_axis, continuous_obj_values, label=r"Lovasz $f_L(X^t)$", marker="s", ms=3)
         ax_gap.plot(steps_axis, duality_gaps, color="black", label="Duality gap", marker="^", ms=3)
         ax_gap.set_xlabel("PGM iteration")
