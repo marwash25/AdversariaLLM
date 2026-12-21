@@ -11,9 +11,9 @@ from .set_functions import LinearCombinationSetFn, SequentialSetFunction, SetFun
 class ZeroSetFn(SequentialSetFunction):
     """Identically zero set function F(S) = 0."""
 
-    def __init__(self, n: int, b: int, device: torch.device):
+    def __init__(self, n: int, b: int, device: torch.device, *, dtype: torch.dtype = torch.float64):
         super().__init__(
-            n, b, device, is_submodular=True, is_non_decreasing=True,
+            n, b, device, dtype=dtype, is_submodular=True, is_non_decreasing=True,
             is_non_increasing=True, max_abs_value=0.0,
         )
 
@@ -21,23 +21,23 @@ class ZeroSetFn(SequentialSetFunction):
         return 0.0, 0
 
     def add_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
-        return torch.zeros((), dtype=torch.float64, device=self.device), 0
+        return torch.zeros((), dtype=self.dtype, device=self.device), 0
 
     def remove_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
-        return torch.zeros((), dtype=torch.float64, device=self.device), 0
+        return torch.zeros((), dtype=self.dtype, device=self.device), 0
 
     def _eval_batch(self, S_batch: list[tuple[Tensor, Tensor]]) -> tuple[Tensor, int, None]:
-        return torch.zeros(len(S_batch), dtype=torch.float64, device=self.device), 0, None
+        return torch.zeros(len(S_batch), dtype=self.dtype, device=self.device), 0, None
 
     def _eval_chain(self, order: tuple[Tensor, Tensor]) -> tuple[Tensor, int, None]:
-        return torch.zeros(order[0].numel(), dtype=torch.float64, device=self.device), 0, None
+        return torch.zeros(order[0].numel(), dtype=self.dtype, device=self.device), 0, None
 
     def _eval_neighbor_marginals(self, S: tuple[Tensor, Tensor]) -> tuple[Tensor, int, Tensor]:
-        zero = torch.zeros((), dtype=torch.float64, device=self.device)
+        zero = torch.zeros((), dtype=self.dtype, device=self.device)
         return zero.expand(self.n, self.b), 0, zero
 
     def _eval_singletons(self) -> tuple[Tensor, int]:
-        return torch.zeros((self.n, self.b), dtype=torch.float64, device=self.device), 0
+        return torch.zeros((self.n, self.b), dtype=self.dtype, device=self.device), 0
 
     def _eval_singletons_removal_marginals(self) -> tuple[Tensor, int]:
         return self.get_singleton_vals()
@@ -46,14 +46,14 @@ class ZeroSetFn(SequentialSetFunction):
 class ModularSetFn(SequentialSetFunction):
     """Modular set function F(S) = sum_{(i, j) in S} W[i, j] for a weight matrix W of shape (n, b)."""
 
-    def __init__(self, W: Tensor):
+    def __init__(self, W: Tensor, dtype: torch.dtype = torch.float64):
         assert W.dim() == 2, "W must have shape (n, b)"
+        self.W = W.to(dtype)
         super().__init__(
-            W.shape[0], W.shape[1], W.device, is_submodular=True,
-            is_non_decreasing=bool((W >= 0).all()),
-            is_non_increasing=bool((W <= 0).all()),
+            W.shape[0], W.shape[1], W.device, dtype=dtype, is_submodular=True,
+            is_non_decreasing=bool((self.W >= 0).all()),
+            is_non_increasing=bool((self.W <= 0).all()),
         )
-        self.W = W.double()
 
     def lovasz_L_bound(self) -> tuple[float, int]:
         """Return the cached exact Lipschitz constant of f_L = ||W||_2 (l2 vector norm)."""
@@ -94,10 +94,10 @@ class QuadraticSetFn(SequentialSetFunction):
     Q has shape (n*b, n*b), with (i, j) represented by flat index i*b + j.
     """
 
-    def __init__(self, Q: Tensor, n: int, b: int):
+    def __init__(self, Q: Tensor, n: int, b: int, dtype: torch.dtype = torch.float64):
         assert Q.shape == (n * b, n * b), "Q must have shape (n*b, n*b)"
         assert torch.equal(Q, Q.T), "Q must be symmetric"
-        self.Q = Q.double()
+        self.Q = Q.to(dtype)
         # compute min and max marginals to deduce monotonicity of F
         off_diag = self.Q.clone()
         off_diag.fill_diagonal_(0)
@@ -108,7 +108,7 @@ class QuadraticSetFn(SequentialSetFunction):
         min_marginals = self._half_diag + self._negative_row_sums
         max_marginals = self._half_diag + self._positive_row_sums
         super().__init__(
-            n, b, Q.device, is_submodular=bool((off_diag <= 0).all()),
+            n, b, Q.device, dtype=dtype, is_submodular=bool((off_diag <= 0).all()),
             is_non_decreasing=bool((min_marginals >= 0).all()),
             is_non_increasing=bool((max_marginals <= 0).all()),
         )
@@ -192,24 +192,24 @@ class WeightedCutSetFn(QuadraticSetFn):
     The inherited self.Q stores this Laplacian, not the input weight matrix.
     """
 
-    def __init__(self, Q: Tensor, n: int, b: int):
+    def __init__(self, Q: Tensor, n: int, b: int, *, dtype: torch.dtype = torch.float64):
         assert Q.shape == (n * b, n * b), "Q must have shape (n*b, n*b)"
         assert bool((Q.diagonal() == 0).all()), "Q must have zero diagonal"
-        weights = Q.double()
+        weights = Q.to(dtype)
         laplacian = -weights
         laplacian.diagonal().copy_(weights.sum(dim=1))
-        super().__init__(laplacian, n, b)
+        super().__init__(laplacian, n, b, dtype=dtype)
 
 
 class SquaredCardinalitySetFn(SequentialSetFunction):
     """Squared cardinality function F(S) = 0.5 * a * |S|^2."""
 
-    def __init__(self, a: Tensor, n: int, b: int):
+    def __init__(self, a: Tensor, n: int, b: int, *, dtype: torch.dtype = torch.float64):
+        self.a = a.to(dtype)
         super().__init__(
-            n, b, a.device, is_submodular=bool(a <= 0),
-            is_non_decreasing=bool(a >= 0), is_non_increasing=bool(a <= 0),
+            n, b, a.device, dtype=dtype, is_submodular=bool(self.a <= 0),
+            is_non_decreasing=bool(self.a >= 0), is_non_increasing=bool(self.a <= 0),
         )
-        self.a = a.double()
 
     def lovasz_L_bound(self) -> tuple[float, int]:
         """Return the cached exact bound |a| sqrt(m(4m^2 - 1)/12), where m = n*b.
@@ -254,12 +254,12 @@ class SquaredCardinalitySetFn(SequentialSetFunction):
 class CardinalityCutSetFn(SequentialSetFunction):
     """Cardinality cut function F(S) = 0.5 * a * |S| * (n*b - |S|)."""
 
-    def __init__(self, a: Tensor, n: int, b: int):
+    def __init__(self, a: Tensor, n: int, b: int, dtype: torch.dtype = torch.float64):
         assert a.dim() == 0, "a must be a scalar tensor"
-        self.a = a.double()
+        self.a = a.to(dtype)
         is_zero = (n * b) == 1 or self.a.item() == 0
         super().__init__(
-            n, b, a.device,
+            n, b, a.device, dtype=dtype,
             is_submodular=is_zero or bool(self.a >= 0),
             is_non_decreasing=is_zero,
             is_non_increasing=is_zero,
@@ -329,7 +329,7 @@ def setfn_submodular_decomp(
     With use_cut=True, H is a WeightedCutSetFn with W = -min(alphas, 0)
     or CardinalityCutSetFn a = -min(alphas, 0) if it is a scalar. 
 
-    Nonnegative bounds return H = ZeroSetFn regardless of use_cut.
+    Both G and H inherit F.dtype. Nonnegative bounds return a ZeroSetFn regardless of use_cut.
 
     Set valid_alphas to False if alphas are not true lower bounds but estimates. 
 
@@ -342,7 +342,7 @@ def setfn_submodular_decomp(
         nonnegative_alphas.fill_diagonal_(True)
     if bool(nonnegative_alphas.all()):
         logging.info("alphas >= 0 for all off-diagonals implies F is already submodular, returning F as G and zero set function as H")
-        H = ZeroSetFn(F.n, F.b, F.device)
+        H = ZeroSetFn(F.n, F.b, F.device, dtype=F.dtype)
         if not F.is_submodular and valid_alphas:
             F.is_submodular = True
             F._lovasz_L_bound = None
@@ -351,13 +351,13 @@ def setfn_submodular_decomp(
     alphas = torch.clamp(alphas, max=0)
 
     if alphas.dim() == 0:
-        H = (CardinalityCutSetFn(-alphas, F.n, F.b) if use_cut
-             else SquaredCardinalitySetFn(alphas, F.n, F.b))
+        H = (CardinalityCutSetFn(-alphas, F.n, F.b, dtype=F.dtype) if use_cut
+             else SquaredCardinalitySetFn(alphas, F.n, F.b, dtype=F.dtype))
     elif use_cut:
         weights = -alphas
         weights.fill_diagonal_(0)
-        H = WeightedCutSetFn(weights, F.n, F.b)
+        H = WeightedCutSetFn(weights, F.n, F.b, dtype=F.dtype)
     else:
-        H = QuadraticSetFn(alphas, F.n, F.b)
+        H = QuadraticSetFn(alphas, F.n, F.b, dtype=F.dtype)
     G = LinearCombinationSetFn([F, H], [1.0, 1.0], is_submodular=valid_alphas)
     return G, H

@@ -8,9 +8,8 @@ from llm_quick_check.attacks.submodular_utils import LatticeFunction, LinearComb
 
 class PolynomialLatticeFunction(LatticeFunction):
     def __init__(self, power=1, dtype=torch.float64, k=4, n=2):
-        super().__init__(k, n)
+        super().__init__(k, n, dtype=dtype)
         self.power = power
-        self.dtype = dtype
         self.batch_calls = 0
         self.chain_calls = 0
         self.neighbor_calls = 0

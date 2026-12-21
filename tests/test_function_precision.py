@@ -9,12 +9,17 @@ import torch
 from llm_quick_check.attacks.dsm import compute_loss
 from llm_quick_check.attacks.submodular_utils import (
     CallableLatticeFunction,
+    CardinalityCutSetFn,
     EneReductionMap,
     LinearCombinationLatticeFn,
     LinearCombinationSetFn,
     ModularSetFn,
+    QuadraticSetFn,
     SetFnReduction,
     SetFunction,
+    WeightedCutSetFn,
+    dca_dsm,
+    latticefn_dr_submodular_decomp,
     pgm_lovasz_set,
     setfn_submodular_decomp,
 )
@@ -101,15 +106,75 @@ def test_set_evaluation_paths_return_float64(kind):
         assert values.dtype == torch.float64
 
 
+def test_float32_functions_and_zero_decompositions_preserve_dtype():
+    dtype = torch.float32
+    weights = torch.tensor([1., 2.], dtype=torch.float64)
+    Q = torch.diag(weights)
+    mapping = EneReductionMap(k=2, n=2, device=torch.device("cpu"))
+    bound = torch.tensor(0., dtype=torch.float64)
+    order = (torch.arange(2), torch.zeros(2, dtype=torch.long))
+    empty = torch.empty(0, dtype=torch.long)
+    for lattice in (
+        ModularLatticeFn(weights, k=2, dtype=dtype),
+        QuadraticLatticeFn(Q, k=2, dtype=dtype),
+        QuadraticLatticeFn(weights[0], k=2, n=2, dtype=dtype),
+        EmbeddingQuadraticLatticeFn(Q, weights, k=2, dtype=dtype),
+    ):
+        G, H = latticefn_dr_submodular_decomp(lattice, bound)
+        assert G.dtype == H.dtype == dtype
+        assert H.eval_neighbors(torch.ones(2, dtype=torch.long), mapping.weights)[0].dtype == dtype
+        reduction = SetFnReduction(G, mapping)
+        assert reduction.dtype == reduction.eval_chain(order)[0].dtype == dtype
+        assert reduction.eval_chain((empty, empty))[0].dtype == dtype
+
+    cut_weights = torch.tensor([[0., 1.], [1., 0.]], dtype=torch.float64)
+    for fn in (
+        ModularSetFn(weights[:, None], dtype=dtype),
+        QuadraticSetFn(Q, 2, 1, dtype=dtype),
+        WeightedCutSetFn(cut_weights, 2, 1, dtype=dtype),
+        SquaredCardinalitySetFn(weights[0], 2, 1, dtype=dtype),
+        CardinalityCutSetFn(weights[0], 2, 1, dtype=dtype),
+    ):
+        G, H = setfn_submodular_decomp(fn, bound)
+        for component in (G, H):
+            assert component.dtype == component.eval_batch([])[0].dtype == dtype
+            assert component.get_singleton_vals()[0].dtype == dtype
+            assert component.eval_chain(order)[0].dtype == dtype
+            assert component.subgradient_lovasz_extension(weights[:, None])[0].dtype == dtype
+
+
+@pytest.mark.parametrize("dtype,bound_dtype", [(torch.float32, torch.float64), (torch.float64, torch.float32)])
+@pytest.mark.parametrize("matrix", [False, True])
+def test_nonzero_decompositions_inherit_objective_dtype(dtype, bound_dtype, matrix):
+    bound = torch.full((2, 2) if matrix else (), 0.5, dtype=bound_dtype)
+    weights = torch.tensor([1., 2.], dtype=dtype)
+    F = ModularSetFn(weights[:, None], dtype=dtype)
+    order = (torch.arange(2), torch.zeros(2, dtype=torch.long))
+    for use_cut in (False, True):
+        G, H = setfn_submodular_decomp(F, -bound, use_cut=use_cut)
+        assert G.dtype == H.dtype == F.dtype
+        torch.testing.assert_close(G.eval_chain(order)[0] - H.eval_chain(order)[0], F.eval_chain(order)[0])
+
+    lattice = ModularLatticeFn(weights, k=2, dtype=dtype)
+    points = torch.tensor([[1, 0], [1, 1]])
+    for projections in (None, torch.tensor([1., 3.], dtype=bound_dtype)):
+        G, H = latticefn_dr_submodular_decomp(lattice, bound, projections)
+        assert G.dtype == H.dtype == lattice.dtype
+        torch.testing.assert_close(G(points)[0] - H(points)[0], lattice(points)[0])
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_linear_combinations_preserve_float32_and_promote_mixed_values(dtype):
-    first = CallableLatticeFunction(2, 1, lambda x: (x[:, 0].float(), 3))
-    second = CallableLatticeFunction(2, 1, lambda x: (x[:, 0].to(dtype), 5))
+    first = CallableLatticeFunction(2, 1, lambda x: (x[:, 0].float(), 3), dtype=torch.float32)
+    second = CallableLatticeFunction(2, 1, lambda x: (x[:, 0].to(dtype), 5), dtype=dtype)
     mapping = EneReductionMap(2, 1, torch.device("cpu"))
     lattice = LinearCombinationLatticeFn([first, second], [2., -0.5])
     combined = LinearCombinationSetFn(
         [SetFnReduction(first, mapping), SetFnReduction(second, mapping)], [2., -0.5]
     )
+    assert lattice.dtype == combined.dtype == dtype
+    assert lattice.eval_batch(torch.empty((0, 1), dtype=torch.long))[0].dtype == dtype
+    assert combined.eval_batch([])[0].dtype == dtype
     point = torch.tensor([1])
     S = (torch.tensor([0]), torch.tensor([0]))
     for value, flops in (lattice.eval_single(point), combined.eval_single(S)):
@@ -123,17 +188,31 @@ def test_linear_combinations_preserve_float32_and_promote_mixed_values(dtype):
     assert combined.get_best_neighbors(S)[0][0] == 0.
 
 
+def test_mixed_sum_promotes_before_accumulating_float32_terms():
+    # A float32 partial sum would lose the unit term before the final cancellation.
+    first = ModularSetFn(torch.tensor([[2. ** 24]]), dtype=torch.float32)
+    second = ModularSetFn(torch.tensor([[1.]]), dtype=torch.float32)
+    third = ModularSetFn(torch.tensor([[-(2. ** 24)]]))
+    combined = LinearCombinationSetFn([first, second, third], [1., 1., 1.])
+    assert combined.eval_single((torch.tensor([0]), torch.tensor([0])))[0].item() == 1.
+
+
+def test_callable_must_match_declared_dtype():
+    fn = CallableLatticeFunction(2, 1, lambda x: (x[:, 0].double(), 0), dtype=torch.float32)
+    with pytest.raises(AssertionError, match="expected torch.float32"):
+        fn.eval_single(torch.tensor([1]))
+
+
 def test_float32_neighbors_preserve_precision_and_half_precision_is_rejected():
-    lattice = CallableLatticeFunction(2, 1, lambda x: (x.float().sum(dim=1), 0))
+    lattice = CallableLatticeFunction(2, 1, lambda x: (x.float().sum(dim=1), 0), dtype=torch.float32)
     point = torch.tensor([1])
     assert lattice.eval_single(point)[0].dtype == torch.float32
     assert lattice.eval_neighbors(point, torch.tensor([1]))[0].dtype == torch.float32
     low_precision = CallableLatticeFunction(2, 1, lambda x: (x.half().sum(dim=1), 0))
-    with pytest.raises(AssertionError, match="float32 or float64"):
+    with pytest.raises(AssertionError, match="torch.float16"):
         low_precision.eval_single(point)
 
     reduction = SetFnReduction(lattice, EneReductionMap(2, 1, torch.device("cpu")))
-    good_set = ModularSetFn(torch.ones(1, 1))
     S = (torch.tensor([0]), torch.tensor([0]))
     assert reduction.eval_single(S)[0].dtype == torch.float32
     assert reduction._eval_neighbors(S)[0].dtype == torch.float32
@@ -143,15 +222,26 @@ def test_float32_neighbors_preserve_precision_and_half_precision_is_rejected():
             return torch.ones(len(sets), dtype=torch.float16), 0, None
 
     low_precision_set = HalfPrecisionSetFunction(1, 1, torch.device("cpu"))
-    for evaluate in (low_precision_set.eval_single, low_precision_set.get_best_neighbors):
-        with pytest.raises(AssertionError, match="float32 or float64"):
+    for evaluate in (low_precision_set.eval_single, low_precision_set.eval_chain, low_precision_set.get_best_neighbors):
+        with pytest.raises(AssertionError, match="torch.float16"):
             evaluate(S)
 
-    # The mixin must reject the component even though the sum would promote to double.
-    mixed = LinearCombinationSetFn([good_set, low_precision_set], [1., 1.])
-    for evaluate in (mixed.eval_single, mixed.eval_chain, mixed.get_best_neighbors):
-        with pytest.raises(AssertionError, match="float32 or float64"):
-            evaluate(S)
+
+def test_zero_hessian_dca_preserves_float32_iterates():
+    # The float32 marginals 10 and (0.3 - 10) do not sum exactly to 0.3.
+    values = torch.tensor([0., -2.5, 10., 0.3], dtype=torch.float32)
+    mapping = EneReductionMap(k=2, n=2, device=torch.device("cpu"))
+    F = SetFnReduction(lambda x: (values[2 * x[:, 0] + x[:, 1]], 0), mapping, dtype=values.dtype)
+    G, H = setfn_submodular_decomp(F, torch.tensor(0., dtype=torch.float64))
+    assert G.dtype == H.dtype == torch.float32
+    with patch.object(F, "subgradient_lovasz_extension", wraps=F.subgradient_lovasz_extension) as subgrad:
+        result = dca_dsm(
+            F, G, H, torch.tensor([1, 1]), num_outer_steps=2, num_inner_steps=2,
+            inner_solver="pgm", L="normalize",
+        )
+    iterates = [call.args[0] for call in subgrad.call_args_list if call.args[0].is_floating_point()]
+    assert iterates and all(X.dtype == torch.float32 for X in iterates)
+    assert result[0][-1] == -2.5
 
 
 @pytest.mark.parametrize("binary", [False, True])

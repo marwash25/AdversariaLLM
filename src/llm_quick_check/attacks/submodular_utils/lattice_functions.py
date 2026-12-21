@@ -4,6 +4,8 @@ Lattice function base classes
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from functools import reduce
+
 import torch
 from torch import Tensor
 
@@ -25,15 +27,17 @@ class LatticeFunction(ABC):
     Subclasses should implement _eval_batch and can override _eval_chain, _eval_neighbors,
     and _eval_singletons_removal_marginals to provide a more efficient implementation.
 
-    All public and private evaluators must return float32 or float64 values.
+    All evaluators return function values in self.dtype (float32 or float64).
     """
 
-    def __init__(self, k: int, n: int):
+    def __init__(self, k: int, n: int, *, dtype: torch.dtype = torch.float64):
         assert n > 0, "n must be positive"
         assert k > 1, "k must be greater than 1"
+        assert dtype in (torch.float32, torch.float64), "dtype must be float32 or float64"
 
         self.n = n
         self.k = k
+        self.dtype = dtype
 
     def _assert_in_Vn(self, x: Tensor) -> None:
         assert x.dtype == torch.long and (x >= 0).all() and (x < self.k).all(), "x must have values in {0, ..., k - 1}"
@@ -54,7 +58,7 @@ class LatticeFunction(ABC):
     def eval_batch(self, x: Tensor) -> tuple[Tensor, int]:
         """Evaluate F on a batch of inputs in V^n.
 
-        An empty batch returns an empty float64 tensor and zero flops without calling _eval_batch.
+        An empty batch returns an empty tensor of self.dtype and zero flops without calling _eval_batch.
 
         Args:
             x: Tensor of shape (batch_size, n). Each row is an integer vector in V^n.
@@ -65,9 +69,9 @@ class LatticeFunction(ABC):
         assert x.dim() == 2 and x.shape[1] == self.n, "x must have shape (batch_size, n)"
         self._assert_in_Vn(x)
         if x.shape[0] == 0:
-            return torch.empty(0, dtype=torch.float64, device=x.device), 0
+            return torch.empty(0, dtype=self.dtype, device=x.device), 0
         Fvalues, flops = self._eval_batch(x)
-        assert Fvalues.dtype in (torch.float32, torch.float64), "_eval_batch must return float32 or float64 values"
+        assert Fvalues.dtype == self.dtype, f"_eval_batch returned {Fvalues.dtype}, expected {self.dtype}"
         assert Fvalues.shape == (x.shape[0],), "_eval_batch must return one scalar per input row"
         assert Fvalues.device == x.device, "_eval_batch must return values on the same device as x"
         return Fvalues, flops
@@ -140,7 +144,7 @@ class LatticeFunction(ABC):
             return Fvalues, flops, x_chain
 
         Fvalues, flops, evaluated_chain = self._eval_chain(order, weights, x_chain)
-        assert Fvalues.dtype in (torch.float32, torch.float64), "_eval_chain must return float32 or float64 values"
+        assert Fvalues.dtype == self.dtype, f"_eval_chain returned {Fvalues.dtype}, expected {self.dtype}"
         assert Fvalues.shape == (m,), "_eval_chain must return one scalar per chain step"
         assert Fvalues.device == rows.device, "_eval_chain must return values on the same device as rows"
         if x_chain is not None:
@@ -234,7 +238,7 @@ class LatticeFunction(ABC):
             return Fvalues, flops, x_neighbors
 
         Fvalues, flops, evaluated_neighbors = self._eval_neighbors(x, (rows, steps), x_neighbors)
-        assert Fvalues.dtype in (torch.float32, torch.float64), "_eval_neighbors must return float32 or float64 values"
+        assert Fvalues.dtype == self.dtype, f"_eval_neighbors returned {Fvalues.dtype}, expected {self.dtype}"
         assert Fvalues.shape == rows.shape, "_eval_neighbors must return one scalar per neighbor"
         assert Fvalues.device == x.device, "_eval_neighbors must return values on the same device as x"
         if x_neighbors is not None:
@@ -277,8 +281,8 @@ class SequentialLatticeFunction(LatticeFunction):
     #TODO: refactor this class to have a state object that contains current_x and current_val which gets updated
     # when _set_state is called.
 
-    def __init__(self, k: int, n: int):
-        super().__init__(k, n)
+    def __init__(self, k: int, n: int, dtype: torch.dtype = torch.float64):
+        super().__init__(k, n, dtype=dtype)
         self.current_x: Tensor | None = None
         self.current_val: Tensor | None = None
 
@@ -414,18 +418,20 @@ class SequentialLatticeFunction(LatticeFunction):
 class CallableLatticeFunction(LatticeFunction):
     """Wrap a batched callable F returning (float32 or float64 values, flops).
 
-    The callable must return float32 or float64 values. This adapter checks the output dtype instead of silently casting it.
+    The callable must return values in the declared dtype. No conversion is performed.
     """
 
     __slots__ = ("_F",)
 
-    def __init__(self, k: int, n: int, F: Callable[[Tensor], tuple[Tensor, int]]):
-        super().__init__(k, n)
+    def __init__(
+        self, k: int, n: int, F: Callable[[Tensor], tuple[Tensor, int]], dtype: torch.dtype = torch.float64
+    ):
+        super().__init__(k, n, dtype=dtype)
         self._F = F
 
     def _eval_batch(self, x: Tensor) -> tuple[Tensor, int]:
         values, flops = self._F(x)
-        assert values.dtype in (torch.float32, torch.float64), "Callable lattice functions must return float32 or float64 values"
+        assert values.dtype == self.dtype, f"Callable returned {values.dtype}, expected {self.dtype}"
         return values, flops
 
 
@@ -438,11 +444,12 @@ class LinearCombinationLatticeFn(LinearCombinationMixin[LatticeFunction], Lattic
     """
     def __init__(self, lattice_fn_list: list[LatticeFunction], alphas: list[float]):
         self._init_linear_comb(lattice_fn_list, alphas)
+        dtype = reduce(torch.promote_types, (F.dtype for F in lattice_fn_list))
         n = lattice_fn_list[0].n
         k = lattice_fn_list[0].k
         assert all(lattice_fn.n == n for lattice_fn in lattice_fn_list), "all lattice functions must have the same n"
         assert all(lattice_fn.k == k for lattice_fn in lattice_fn_list), "all lattice functions must have the same k"
-        super().__init__(k, n)
+        super().__init__(k, n, dtype=dtype)
 
     def _eval_batch(self, x: Tensor) -> tuple[Tensor, int]:
         return self._eval_linear_comb(lambda F: F._eval_batch(x))
@@ -466,10 +473,10 @@ class LinearCombinationLatticeFn(LinearCombinationMixin[LatticeFunction], Lattic
             lambda F, neighbors: F._eval_neighbors(x, moves, neighbors), x_neighbors
         )
 
-def make_zero_lattice_fn(k: int, n: int) -> LatticeFunction:
+def make_zero_lattice_fn(k: int, n: int, dtype: torch.dtype = torch.float64) -> LatticeFunction:
     """Return a lattice function F(x)=0 for all x in V^n."""
 
     def zero_F(x: Tensor) -> tuple[Tensor, int]:
-        return torch.zeros((x.shape[0],), device=x.device, dtype=torch.float64), 0
+        return torch.zeros((x.shape[0],), device=x.device, dtype=dtype), 0
 
-    return CallableLatticeFunction(k, n, zero_F)
+    return CallableLatticeFunction(k, n, zero_F, dtype=dtype)

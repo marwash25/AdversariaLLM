@@ -148,7 +148,9 @@ def test_general_pgm_projection_gap_and_filtered_history(reject_all, is_submodul
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_reduction_set_histories_align_with_stacked_lattice_points(L, gap_tol, dtype):
     reduction_map = EneReductionMap(k=4, n=2, device=torch.device("cpu"))
-    fn = SetFnReduction(lambda x: (x[:, 0].to(dtype) - x[:, 1].to(dtype).square(), 7 * len(x)), reduction_map)
+    fn = SetFnReduction(
+        lambda x: (x[:, 0].to(dtype) - x[:, 1].to(dtype).square(), 7 * len(x)), reduction_map, dtype=dtype
+    )
     X = torch.full((fn.n, fn.b), 0.5)
     iterates = []
     original_subgradient = fn.subgradient_lovasz_extension

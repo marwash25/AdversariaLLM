@@ -19,7 +19,10 @@ class LinearCombinationMixin(Generic[Fn]):
     and provide typed evaluation methods that delegate to _eval_linear_comb.
     """
 
+    dtype: torch.dtype
+
     def _init_linear_comb(self, functions: list[Fn], alphas: list[float]) -> None:
+        """Store the component functions and their coefficients."""
         assert len(functions) == len(alphas), "functions and alphas must have the same length"
         assert len(functions) > 0, "functions must be non-empty"
         self.functions = functions
@@ -33,10 +36,8 @@ class LinearCombinationMixin(Generic[Fn]):
         Fvalues = 0
         for alpha, F in zip(self.alphas, self.functions):
             vals, flops = eval_fn(F)
-            # Check each component before promotion can hide an unsupported dtype.
-            assert vals.dtype in (torch.float32, torch.float64), "Linear combination components must return float32 or float64 values"
             total_flops += flops
-            Fvalues = Fvalues + alpha * vals
+            Fvalues = Fvalues + alpha * vals.to(self.dtype)
         return Fvalues, total_flops
 
     def _eval_linear_comb_with_auxiliary(

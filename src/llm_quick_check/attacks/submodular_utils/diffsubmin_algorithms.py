@@ -423,7 +423,9 @@ def dca_dsm(
 
         if inner_solver == "pgm":
             # minimize upper bound on F_set: F_set_upperbd(S) = G_set(S) - <subgrad_H, 1_S>
-            F_set_upperbd = LinearCombinationSetFn([G_set, ModularSetFn(subgrad_H)],[1.0, -1.0], is_submodular=G_set.is_submodular) # if we add supermodular attribute, submodularity would be inferred here
+            H_set_lowerbd = ModularSetFn(subgrad_H, dtype=H_set.dtype)
+            # if we add supermodular attribute, submodularity could be inferred here
+            F_set_upperbd = LinearCombinationSetFn([G_set, H_set_lowerbd], [1.0, -1.0], is_submodular=G_set.is_submodular)
 
             # warm start pgm with current X as initial solution
             inner_best_set, inner_best_continuous_sol, inner_discrete_values[result_idx], inner_discrete_values_filtered[result_idx], \
@@ -441,7 +443,7 @@ def dca_dsm(
             prev_cont_value = inner_continuous_values[result_idx][0] # f_L_upperbd(X) = g_L(X) - <subgrad_H, X> = g_L(X) - h_L(X) = f_L(X)
             # X.float() is needed to avoid assertion being triggered due to difference between batched and single cross entropy loss evaluations,
             # since inner_continuous_values is set to Fvalues[nnz-1] in pgm while lovasz_extension(X) returns F_set(S) if X is of type long.
-            assert isclose(prev_cont_value,  (continuous_obj_values[result_idx-1] if iter > 0 else  F_set.lovasz_extension(X.float())), rel_tol=1e-8, abs_tol=1e-8), \
+            assert isclose(prev_cont_value,  (continuous_obj_values[result_idx-1] if iter > 0 else  F_set.lovasz_extension(X.float())), rel_tol=1e-6, abs_tol=1e-6), \
             "prev_cont_value should match the continuous obj value of the previous outer step." # TODO: remove the check for iter==0 when done debugging
 
 

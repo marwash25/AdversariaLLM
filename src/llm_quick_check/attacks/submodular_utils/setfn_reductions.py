@@ -197,22 +197,27 @@ class SetFnReduction(SetFunction):
     """Reduction from a lattice function F: V^n -> R where V = {0, 1,..., k - 1},
     to a set function F_set: 2^U -> R, U:= [n] x [b], using a SetToLatticeMap for M.
 
-    F is expected to be normalized, i.e., F(0) = 0, and its evaluators must return float32 or float64 values.
+    F is expected to be normalized, i.e., F(0) = 0. The reduction inherits the lattice
+    function's dtype. For a plain callable, specify its output dtype (default float64).
     """
 
     def __init__(
         self,
         lattice_fn: Callable[[Tensor], tuple[Tensor, int]] | LatticeFunction,
         reduction_map: SetToLatticeMap,
+        dtype: torch.dtype | None = None,
     ):
-        super().__init__(n=reduction_map.n, b=reduction_map.b, device=reduction_map.device)
+        if isinstance(lattice_fn, LatticeFunction):
+            assert dtype is None or dtype == lattice_fn.dtype, "The reduction must match the lattice function's dtype"
+        else:
+            lattice_fn = CallableLatticeFunction(
+                reduction_map.k, reduction_map.n, lattice_fn, dtype=torch.float64 if dtype is None else dtype
+            )
+        super().__init__(n=reduction_map.n, b=reduction_map.b, device=reduction_map.device, dtype=lattice_fn.dtype)
         self.map = reduction_map
         self.k = reduction_map.k
         assert self.k > 1, "k must be greater than 1"
-        self.lattice_fn: LatticeFunction = (
-            lattice_fn if isinstance(lattice_fn, LatticeFunction)
-            else CallableLatticeFunction(self.k, self.n, lattice_fn)
-        )
+        self.lattice_fn = lattice_fn
         assert self.lattice_fn.n == self.n, "lattice_fn.n must match reduction_map.n"
         assert self.lattice_fn.k == self.k, "lattice_fn.k must match reduction_map.k"
     
@@ -356,7 +361,7 @@ class SetFnReduction(SetFunction):
         t_start = time.time()
         nb = self.n * self.b
         if nb < 2: # possible if n = 1 and k = 2 (so b = 1), no distinct pairs u1, u2 in this case, so Q = 0
-            return torch.zeros((self.n, self.n), device=self.device, dtype=torch.float64), 0, 0.0
+            return torch.zeros((self.n, self.n), device=self.device, dtype=self.dtype), 0, 0.0
         singleton_vals, flops_singletons = self.get_singleton_vals()
         pair_vals, rows, cols, flops_pairs = self.eval_all_pairs()
         i1, i2 = rows[0], rows[1]
@@ -509,9 +514,10 @@ class EneSubmodularSetFnReduction(SetFnReduction):
         k: int,
         n: int,
         device: torch.device,
+        dtype: torch.dtype | None = None,
     ):
         ene_map = EneReductionMap(k, n, device)
-        super().__init__(lattice_fn, ene_map)
+        super().__init__(lattice_fn, ene_map, dtype=dtype)
 
 
 
@@ -564,7 +570,8 @@ class BinarySubmodularSetFnReduction(SetFnReduction):
         k: int,
         n: int,
         device: torch.device,
+        dtype: torch.dtype | None = None,
     ):
         binary_map = BinaryRepresentationMap(k, n, device)
         assert k == 2**binary_map.b, "k must be a power of 2"
-        super().__init__(lattice_fn, binary_map)
+        super().__init__(lattice_fn, binary_map, dtype=dtype)

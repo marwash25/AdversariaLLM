@@ -205,7 +205,7 @@ def _run_toy_demo(out: Path, n: int, k: int, style: PlotStyle) -> None:
         vals = 0.01 * (x.sum(dim=1).float() ** 2)
         return vals, 0
 
-    F = CallableLatticeFunction(k, n, objective)
+    F = CallableLatticeFunction(k, n, objective, dtype=torch.float32)
     red = BinarySubmodularSetFnReduction(F, k, n, device)
 
     singleton_vals, _ = red.get_singleton_vals()

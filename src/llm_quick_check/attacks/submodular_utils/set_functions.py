@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import reduce
 from math import inf
 from typing import Any
 import logging
@@ -34,7 +35,7 @@ class SetFunction(ABC):
     Public eval_* methods are wrappers for the private _eval_* methods, with inputs and outputs validated. 
     Subclasses should implement _eval_batch and can override _eval_chain and _eval_neighbors for efficiency.
 
-    All public and private evaluators must return float32 or float64 values.
+    All evaluators return function values in self.dtype (float32 or float64).
 
     F is expected to be normalized, i.e., F(empty set) = 0, for use by the Lovasz utilities.
 
@@ -47,16 +48,19 @@ class SetFunction(ABC):
 
     def __init__(
         self, n: int, b: int, device: torch.device, *,
+        dtype: torch.dtype = torch.float64,
         is_submodular: bool = False,
         is_non_decreasing: bool = False,
         is_non_increasing: bool = False,
         max_abs_value: float | None = None,
     ):
         assert n > 0 and b > 0, "n and b must be positive"
+        assert dtype in (torch.float32, torch.float64), "dtype must be float32 or float64"
         assert max_abs_value is None or max_abs_value >= 0, "max_abs_value must be nonnegative"
         self.n = n
         self.b = b
         self.device = torch.device(device)
+        self.dtype = dtype
         self.is_submodular = is_submodular
         self.is_non_decreasing = is_non_decreasing
         self.is_non_increasing = is_non_increasing
@@ -116,7 +120,7 @@ class SetFunction(ABC):
     ) -> tuple[Tensor, int, object | None]:
         """Evaluate F on a batch of sets in [n] x [b].
 
-        An empty batch returns an empty float64 tensor, zero flops, and None without calling _eval_batch.
+        An empty batch returns an empty tensor of self.dtype, zero flops, and None without calling _eval_batch.
 
         Args:
             S_batch: List of batch_size (rows, cols) tuples of 1D long tensors.
@@ -130,9 +134,9 @@ class SetFunction(ABC):
         for S in S_batch:
             assert_valid_set(S, n=self.n, b=self.b, device=self.device)
         if not S_batch:
-            return torch.empty(0, dtype=torch.float64, device=self.device), 0, None
+            return torch.empty(0, dtype=self.dtype, device=self.device), 0, None
         Fvalues, flops, auxiliary_data = self._eval_batch(S_batch)
-        assert Fvalues.dtype in (torch.float32, torch.float64), "_eval_batch must return float32 or float64 values"
+        assert Fvalues.dtype == self.dtype, f"_eval_batch returned {Fvalues.dtype}, expected {self.dtype}"
         assert Fvalues.shape == (len(S_batch),), "_eval_batch must return one scalar per set"
         assert Fvalues.device == self.device, "_eval_batch must return values on self.device"
         return Fvalues, flops, auxiliary_data
@@ -175,7 +179,7 @@ class SetFunction(ABC):
         assert_valid_set(order, n=self.n, b=self.b, device=self.device)
         m = order[0].numel()
         Fvalues, flops, auxiliary_data = self._eval_chain(order)
-        assert Fvalues.dtype in (torch.float32, torch.float64), "_eval_chain must return float32 or float64 values"
+        assert Fvalues.dtype == self.dtype, f"_eval_chain returned {Fvalues.dtype}, expected {self.dtype}"
         assert Fvalues.shape == (m,), "_eval_chain must return one scalar per chain step"
         assert Fvalues.device == self.device, "_eval_chain must return values on self.device"
         return Fvalues, flops, auxiliary_data
@@ -327,7 +331,7 @@ class SetFunction(ABC):
         """
         if self._singleton_vals is None:
             self._singleton_vals, flops = self._eval_singletons()
-            assert self._singleton_vals.dtype in (torch.float32, torch.float64), "_eval_singletons must return float32 or float64 values"
+            assert self._singleton_vals.dtype == self.dtype, f"_eval_singletons returned {self._singleton_vals.dtype}, expected {self.dtype}"
             return self._singleton_vals, flops
         return self._singleton_vals, 0
 
@@ -346,7 +350,7 @@ class SetFunction(ABC):
         """
         if self._singleton_rmv_vals is None:
             self._singleton_rmv_vals, flops = self._eval_singletons_removal_marginals()
-            assert self._singleton_rmv_vals.dtype in (torch.float32, torch.float64), "_eval_singletons_removal_marginals must return float32 or float64 values"
+            assert self._singleton_rmv_vals.dtype == self.dtype, f"_eval_singletons_removal_marginals returned {self._singleton_rmv_vals.dtype}, expected {self.dtype}"
             return self._singleton_rmv_vals, flops
         return self._singleton_rmv_vals, 0
 
@@ -466,7 +470,7 @@ class SetFunction(ABC):
         assert_valid_set(S, n=self.n, b=self.b, device=self.device)
         S_neighbors = []
         values, flops, auxiliary_data = self._eval_neighbors(S, S_neighbors)
-        assert values.dtype in (torch.float32, torch.float64), "_eval_neighbors must return float32 or float64 values"
+        assert values.dtype == self.dtype, f"_eval_neighbors returned {values.dtype}, expected {self.dtype}"
         assert values.shape == (self.n * self.b,), "_eval_neighbors must return values for all n * b distinct neighbors"
         S_neighbor_at = lambda idx: S_neighbors[idx] if S_neighbors else self._neighbor(S, idx)
         unfiltered, filtered = self._select_best_neighbors(
@@ -684,6 +688,7 @@ class LinearCombinationSetFn(LinearCombinationMixin[SetFunction], SetFunction):
         max_abs_value: float | None = None,
     ):
         self._init_linear_comb(set_fn_list, alphas)
+        dtype = reduce(torch.promote_types, (F.dtype for F in set_fn_list))
         n = set_fn_list[0].n
         b = set_fn_list[0].b
         device = set_fn_list[0].device
@@ -705,6 +710,7 @@ class LinearCombinationSetFn(LinearCombinationMixin[SetFunction], SetFunction):
         )
         super().__init__(
             n, b, device,
+            dtype=dtype,
             max_abs_value=max_abs_value,
             is_submodular=is_submodular,
             is_non_decreasing=is_non_decreasing,

@@ -18,7 +18,7 @@ class QuadraticLatticeFn(SequentialLatticeFunction):
     for an n-by-n constant matrix Q = c * 11^T, i.e. F(x) = 0.5 * c * (sum_i x_i)^2.
     """
 
-    def __init__(self, Q: Tensor, k: int, n: int | None = None):
+    def __init__(self, Q: Tensor, k: int, n: int | None = None, dtype: torch.dtype = torch.float64):
         if Q.dim() == 0:
             assert n is not None and n > 0, "n is required when Q is a scalar (constant matrix c * 11^T)"
             self._sum_x = None
@@ -28,8 +28,8 @@ class QuadraticLatticeFn(SequentialLatticeFunction):
             n = Q.shape[0]
         else:
             raise ValueError("Q must be a square matrix or a scalar tensor (constant c) with n set")
-        super().__init__(k, n)
-        self.Q = Q.double()
+        super().__init__(k, n, dtype=dtype)
+        self.Q = Q.to(dtype)
 
     def _eval_batch(self, x: Tensor) -> tuple[Tensor, int]:
         assert x.device == self.Q.device, "x and Q must be on the same device"
@@ -89,14 +89,15 @@ class EmbeddingQuadraticLatticeFn(QuadraticLatticeFn):
         k: int,
         n: int | None = None,
         normalize: bool = True,
+        dtype: torch.dtype = torch.float64,
     ):
         assert embedding_projections.shape == (k,), "embedding_projections must have shape (k,)"
         assert Q.device == embedding_projections.device, "Q and embedding_projections must be on the same device"
         if Q.dim() == 0:
             assert n is not None and n > 0, "n is required when Q is a scalar (constant matrix c * 11^T)"
             Q = Q * torch.ones((n, n), dtype=Q.dtype, device=Q.device)
-        super().__init__(Q, k, n)
-        self.embedding_projections = embedding_projections.double()
+        super().__init__(Q, k, n, dtype=dtype)
+        self.embedding_projections = embedding_projections.to(dtype)
         zero_x = torch.zeros(1, self.n, dtype=torch.long, device=self.Q.device)
         self.p_0 = self._projections(zero_x) if normalize else zero_x
         # if normalize:
@@ -127,9 +128,9 @@ class EmbeddingQuadraticLatticeFn(QuadraticLatticeFn):
 class ModularLatticeFn(SequentialLatticeFunction): # TODO: not used anywhere yet, remove if not needed
     """Modular lattice function F(x) = w^T x."""
 
-    def __init__(self, w: Tensor, k: int):
-        super().__init__(k, w.shape[0])
-        self.w = w.double()
+    def __init__(self, w: Tensor, k: int, dtype: torch.dtype = torch.float64):
+        super().__init__(k, w.shape[0], dtype=dtype)
+        self.w = w.to(dtype)
 
     def _eval_batch(self, x: Tensor) -> tuple[Tensor, int]:
         assert x.device == self.w.device, "x and w must be on the same device"
@@ -150,6 +151,7 @@ def latticefn_dr_submodular_decomp(
     embedding_projections: Tensor | None = None,
 ) -> tuple[LatticeFunction, LatticeFunction]:
     r"""Decompose a lattice function F: V^n -> R into the difference of two DR-submodular lattice functions G and H:
+
     F = G - H, with G = F + H and
     if embedding_projections is not None:
         H(x) = 0.5 * (p_x - p_0)^T Q (p_x - p_0), where p_x = embedding_projections[x],
@@ -158,16 +160,18 @@ def latticefn_dr_submodular_decomp(
     where Q = -max(hessian_upperbd, 0) if hessian_upperbd is a matrix or Q = -max(hessian_upperbd, 0) * 11^T if it is a scalar,
     and
         ((F(x + a_1 e_i1 + a_2 e_i2) - F(x + a_2 e_i2)) - (F(x + a_1 e_i1) - F(x))) <=  a_1 a_2 hessian_upperbd[i1, i2] (this is -alpha^unit_{i_1, i_2} in notes)
+    
+    Both G and H inherit F.dtype. 
     """
     if hessian_upperbd.max().item() <= 0: # DCA reduces to its submodular minimization inner solver in this case
         logging.info("hessian_upperbd <= 0 implies F is already DR-submodular, returning F as G and zero lattice function as H")
-        H = make_zero_lattice_fn(F.k, F.n)
+        H = make_zero_lattice_fn(F.k, F.n, dtype=F.dtype)
         return F, H
 
     alpha = -torch.clamp(hessian_upperbd, min=0)
     if embedding_projections is None:
-        H = QuadraticLatticeFn(alpha, F.k, F.n)
+        H = QuadraticLatticeFn(alpha, F.k, F.n, dtype=F.dtype)
     else:
-        H = EmbeddingQuadraticLatticeFn(alpha, embedding_projections, F.k, F.n)
+        H = EmbeddingQuadraticLatticeFn(alpha, embedding_projections, F.k, F.n, dtype=F.dtype)
     G = LinearCombinationLatticeFn([F, H], [1.0, 1.0])
     return G, H

@@ -363,8 +363,9 @@ class DSMAttack(Attack):
         # define loss_fn over V^n where V = {0, 1, ..., valid_vocab_size - 1} and n = n_optim_tokens
         # on the permuted embedding matrix. Need to apply embeddings_perm (defined on V^n, so should be applied first)
         # and map back to original token ids
-        # Use float32 for standalone PGM and float64 for other optimizers.
-        loss_dtype = torch.float32 if self.config.optimizer == "pgm" else torch.float64
+        # With a zero Hessian bound, DCA's inner problem is the original PGM objective.
+        zero_bound_dca = self.config.optimizer == "dca" and self.config.dca_config.hessian_upperbd == 0
+        loss_dtype = torch.float32 if self.config.optimizer == "pgm" or zero_bound_dca else torch.float64
         logging.info("Loss and optimization precision: %s", loss_dtype)
         loss_fn = lambda attack_ids: compute_loss_with_max_batchsize(
             model, self.valid_token_ids[self._embeddings_perm[attack_ids]], tokens, target_mask, attack_mask, self.config.lm_reg_weight, loss_dtype
@@ -397,7 +398,7 @@ class DSMAttack(Attack):
                 raise ValueError(f"Filtering for {self.config.placement} placement not supported yet.")
 
         # reduce to set function
-        F_set = EneSubmodularSetFnReduction(F, self.valid_vocab_size, n_optim_tokens, device)
+        F_set = EneSubmodularSetFnReduction(F, self.valid_vocab_size, n_optim_tokens, device, dtype=loss_dtype)
         filter_prefixes = make_lattice_prefix_filter(filter_fn, filter_zero)
 
         # TODO: Standardize optimizer interface
@@ -424,7 +425,7 @@ class DSMAttack(Attack):
                 values, flops = F(attack_ids)
                 return -values, flops
 
-            negative_F_set = SetFnReduction(negative_F, F_set.map)
+            negative_F_set = SetFnReduction(negative_F, F_set.map, dtype=F_set.dtype)
             filter_lattice = make_lattice_filter(filter_fn, filter_zero)
             setup_time = time.time() - t_start
             setup_flops = loss_0_flops
@@ -488,7 +489,7 @@ class DSMAttack(Attack):
                     logging.info(f"Time taken to compute Hessian upper bound at zero: {time_hessian_bd}")
 
             else:
-                hessian_upperbd = torch.tensor(dca_config.hessian_upperbd, device=device, dtype=torch.float64)
+                hessian_upperbd = torch.tensor(dca_config.hessian_upperbd, device=device, dtype=loss_dtype)
                 logging.info(f"Decomposition uses scalar Hessian upper bound {hessian_upperbd}")
                 flops_hessian_bd = 0
 

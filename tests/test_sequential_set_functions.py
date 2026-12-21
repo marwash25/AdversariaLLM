@@ -170,12 +170,12 @@ def test_chain_and_removal_marginals_match_direct_evaluation(cls, offset):
 def test_chain_and_removal_marginals_preserve_objective_dtype(dtype):
     class Cardinality(SequentialSetFunction):
         def _eval_batch(self, sets):
-            values = torch.tensor([rows.numel() for rows, _ in sets], dtype=dtype, device=self.device)
+            values = torch.tensor([rows.numel() for rows, _ in sets], dtype=self.dtype, device=self.device)
             return values, 0, None
 
-    fn = Cardinality(1, 2, torch.device("cpu"))
+    fn = Cardinality(1, 2, torch.device("cpu"), dtype=dtype)
     empty = torch.empty(0, dtype=torch.long)
-    assert fn.eval_chain((empty, empty))[0].dtype == fn.eval_batch([])[0].dtype == torch.float64
+    assert fn.eval_chain((empty, empty))[0].dtype == fn.eval_batch([])[0].dtype == dtype
     values, _, _ = fn.eval_chain((torch.tensor([0, 0]), torch.tensor([1, 0])))
     marginals, _ = fn.get_singleton_removal_marginals()
     torch.testing.assert_close(values, torch.tensor([1., 2.], dtype=dtype))
