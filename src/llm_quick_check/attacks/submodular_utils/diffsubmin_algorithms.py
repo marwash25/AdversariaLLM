@@ -97,6 +97,33 @@ def trim_ground_set(F_set: SetFunction, X_init: Tensor) -> tuple[Tensor, int]:
     return X_init, flops_singletons + flops_singletons_rmv
 
 
+def _local_search_point(
+    X: Tensor,
+    order: tuple[Tensor, Tensor],
+    S: tuple[Tensor, Tensor],
+    S_neighbor: tuple[Tensor, Tensor],
+) -> tuple[Tensor, Tensor]:
+    """Adjust the changed coordinate and keep both sets as prefixes of the greedy order."""
+    m = S[0].numel()
+    changed = torch.zeros_like(X, dtype=torch.bool)
+    changed[S] = True
+    changed[S_neighbor] ^= True # XOR
+
+    X_tilde = X.clone()
+    if S_neighbor[0].numel() > m: # elt added
+        X_tilde[changed] = X[order][m - 1] if m else 1
+    else: # elt removed
+        X_tilde[changed] = X[order][m] if m < X.numel() else 0
+
+    # Keep the original order except for the moved element. Place the moved element
+    # between the last member of S and the first nonmember
+    N = X.numel()
+    tie_breaker_tilde = torch.empty_like(X, dtype=torch.float64)
+    tie_breaker_tilde[order] = torch.arange(N, 0, -1, device=X.device, dtype=tie_breaker_tilde.dtype)
+    tie_breaker_tilde[changed] = N - m + 0.5
+    return X_tilde, tie_breaker_tilde
+
+
 # TODO: Both PGM and DCA essentially ignore filtering for the opt itself for now, except for storing filtered solutions at each iteration.
 # This would change if we modify GCG loss to return larger values for unreachable solutions.
 
@@ -113,6 +140,8 @@ def pgm_lovasz_set(
     filter_prefixes: Callable[[object | None], list[int]] | None = None,
     enable_trimming: bool = True,
     step_offset: int = 0,
+    local_search: bool = False,
+    filter_neighbors: Callable[[object | None], list[int]] | None = None,
 ):
     """Apply projected subgradient method (PGM) to the problem min_{X in [0,1]^n x b} f_L(X)
     where f_L is the Lovasz extension of a normalized set function F_set: 2^([n] x [b]) -> R.
@@ -141,16 +170,25 @@ def pgm_lovasz_set(
         is True. Defaults to True; ignored for functions not known to be submodular.
         step_offset: Number of previous updates to count in the step-size schedule.
         Dual averaging starts fresh on each call. Polyak steps ignore this offset.
+        local_search: At each iteration, a local search from rounded set. If best neighbor is better,
+        compute the next subgradient at an adjusted point X_tilde^t where both sets are prefixes.
+        Filtering only affects the reported solutions.
+        filter_neighbors: Optional callback taking neighbor auxiliary data and returning
+        eligible zero-based neighbor indices. When local_search=True, provide both
+        filter_prefixes and filter_neighbors or neither.
 
     Returns:
         best_discrete_sol: Tuple (rows, cols) of long tensors, the unfiltered set with the lowest
         objective value over all iterations. None if no iteration was run.
-        best_continuous_sol: Tensor of shape (n, b), the iterate X^t that produced best_discrete_sol.
+        best_continuous_sol: Tensor of shape (n, b), the fractional point that produced best_discrete_sol.
         discrete_obj_values: List of T floats, discrete objective values F_set(S^t) for each iteration t.
+        With local search, record the minimum over the evaluated prefixes of X^t and X_tilde^t.
         T is number of iterations ran (includes initial iter, can be less than num_steps + 1 if converged earlier).
-        discrete_obj_values_filtered: same as discrete_obj_values but with filtered solutions if filtering is enabled.
-        Entries are inf for iterations where no candidate solution was retained by the filter.
+        discrete_obj_values_filtered: Minimum over eligible prefixes, including those of X_tilde^t and the best
+        eligible neighbor when local search improves the unfiltered objective.
+        Entries are inf when no eligible candidate is considered.
         continuous_obj_values: List of T floats, continuous objective values f_L(X^t) for each iteration t.
+        With local search, evaluate f_L(X_tilde^t) at every iteration, including the last.
         duality_gaps: List of T floats, gap between the best discrete objective so far and the dual value of the
         averaged subgradient. True duality gaps only if F_set is submodular.
         discrete_sols_filtered: List of T sets as (rows, cols) tuples, filtered if filtering is enabled.
@@ -177,6 +215,10 @@ def pgm_lovasz_set(
     assert X_init.shape == (F_set.n, F_set.b), "X_init must have shape (n, b)"
     assert X_init.device == F_set.device, "X_init and F_set must use the same device"
     assert ((X_init >= 0) & (X_init <= 1)).all(), "X_init must have entries in [0, 1]"
+    if local_search:
+        assert (filter_prefixes is None) == (filter_neighbors is None), (
+            "Provide both filters or neither when local_search=True."
+        )
     X = X_init
     flops_trimming = 0
     if enable_trimming and F_set.is_submodular:
@@ -230,18 +272,49 @@ def pgm_lovasz_set(
             tie_breaker = torch.randperm(n * b, device=X.device, dtype=torch.long).view(n, b)
         else:
             tie_breaker = None
-        subgradient, order, Fvalues, flops_subgrad, auxiliary_data = F_set.subgradient_lovasz_extension(X, tie_breaker)
-        (F_round, S_round, auxiliary_round), (F_round_filtered, S_round_filtered, auxiliary_round_filtered) = F_set.round_lovasz_extension(
+        subgradient, order, Fvalues, flops_iter, auxiliary_data = F_set.subgradient_lovasz_extension(X, tie_breaker)
+        round_unfiltered, round_filtered = F_set.round_lovasz_extension(
             order=order, Fvalues=Fvalues, auxiliary_input=auxiliary_data,
             filter_prefixes=filter_prefixes,
-        )
-        cont_value = F_set.lovasz_extension(X, subgradient, Fvalues)
+        )  # (F_round, S_round, auxiliary_round), (F_round_filtered, S_round_filtered, auxiliary_round_filtered)
 
+        X_tilde = X
+        if local_search and iter > 0:
+            best_neighbor, best_neighbor_filtered, flops_neighbors = F_set.get_best_neighbors(
+                round_unfiltered[1], filter_neighbors=filter_neighbors,
+            )
+            flops_iter += flops_neighbors
+            if best_neighbor[0] < round_unfiltered[0]: #F_best_neighbor < F_round
+                logging.info(
+                    "Local search found a better neighbor at PGM iteration %d. Objective decreased from %s to %s.",
+                    iter, round_unfiltered[0], best_neighbor[0],
+                )
+                X_tilde, tie_breaker_tilde = _local_search_point(X, order, round_unfiltered[1], best_neighbor[1])
+                # TODO: we can reuse some of the chain evaluations from X since only some changed
+                subgradient, order, Fvalues, flops_ls_subgrad, auxiliary_data = F_set.subgradient_lovasz_extension(
+                    X_tilde, tie_breaker_tilde
+                )
+                flops_iter += flops_ls_subgrad
+                # Rounding X_tilde^t reuses the chain values and in exact arithmetic satisfies
+                # F(Round(X_tilde^t)) <= F(best_neighbor) < F(Round(X^t))
+                # since best_neighbor is a prefix of X_tilde.
+                round_unfiltered, round_tilde_filtered = F_set.round_lovasz_extension(
+                    order=order, Fvalues=Fvalues, auxiliary_input=auxiliary_data,
+                    filter_prefixes=filter_prefixes,
+                )
+                if filter_prefixes is None:
+                    # Chain and neighbor evaluations of the same set can differ by roundoff.
+                    round_filtered = round_unfiltered
+                else:
+                    round_filtered = min(round_filtered, round_tilde_filtered, best_neighbor_filtered, key=lambda result: result[0])
+        cont_value = F_set.lovasz_extension(X_tilde, subgradient, Fvalues)
+        F_round, S_round, auxiliary_round = round_unfiltered
+        F_round_filtered, S_round_filtered, auxiliary_round_filtered = round_filtered
         if F_round < best_discrete_obj:
             best_discrete_obj = F_round
             best_discrete_sol = (S_round[0].clone(), S_round[1].clone())
             best_auxiliary_sol = auxiliary_round.clone() if isinstance(auxiliary_round, Tensor) else deepcopy(auxiliary_round)
-            best_continuous_sol = X.clone()
+            best_continuous_sol = X_tilde.clone()
             # best_continuous_obj = cont_value
 
         discrete_obj_values[iter] = F_round # best_discrete_obj
@@ -265,7 +338,7 @@ def pgm_lovasz_set(
         times[iter] = time.time() - time_start
 
          # TODO: add flops for prefill to initial step flops as done in GCG if we do prefill
-        flops[iter] = flops_subgrad # only subgradient involves function evaluations
+        flops[iter] = flops_iter
         if iter == 0:
             flops[iter] += flops_L + flops_trimming
 

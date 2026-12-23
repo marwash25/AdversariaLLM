@@ -10,6 +10,7 @@ from llm_quick_check.attacks.submodular_utils import (
     EneReductionMap,
     LinearCombinationSetFn,
     ModularSetFn,
+    QuadraticSetFn,
     SetFnReduction,
     make_lattice_filter,
     make_lattice_prefix_filter,
@@ -59,6 +60,170 @@ def test_pgm_step_offset_keeps_dual_averaging_local(L):
         expected = [0., -scale / sqrt(4), -scale * (1 / sqrt(4) + 1 / sqrt(5))]
     assert result[4] == pytest.approx(expected)
     assert result[5] == [0., 0., 0.]
+
+
+@pytest.mark.parametrize("weights, rounded_value, changed, boundary", [
+    ([2., 2., 2., -1.], 0., 3, 1.),       # Add to the empty set.
+    ([1., -2., -2., -2.], -5., 0, 0.),    # Remove from the full set.
+    ([-2., 2., 1., -1.], -2., 3, 0.82),   # Add at the minimum inside the prefix.
+    ([1., -3., 1., 2.], -2., 0, 0.29),    # Remove at the maximum outside the prefix.
+])
+def test_pgm_local_search_after_final_projection(weights, rounded_value, changed, boundary):
+    W = torch.tensor(weights, dtype=torch.float64).reshape(2, 2)
+    fn = ModularSetFn(W)
+    X = torch.tensor([[0.8, 0.7], [0.3, 0.1]], dtype=torch.float64)
+    with patch.object(fn, "get_best_neighbors", wraps=fn.get_best_neighbors) as search:
+        result = pgm_lovasz_set(fn, X, num_steps=1, L=200., enable_trimming=False, local_search=True)
+
+    search.assert_called_once()
+    best, point, values, filtered, continuous, gaps, sets = result[:7]
+    expected = X - 0.01 * W
+    expected.flatten()[changed] = boundary
+    torch.testing.assert_close(point, expected)
+    assert continuous[-1] == pytest.approx((expected * W).sum().item())
+    torch.testing.assert_close(best, (W < 0).nonzero(as_tuple=True))
+    torch.testing.assert_close(sets[1], best)
+    assert values == filtered == [rounded_value, rounded_value - 1.]
+    assert gaps == [1., 0.]
+
+
+def test_pgm_prefers_first_adjusted_prefix_tied_with_best_neighbor():
+    # ABC rounds to the full set. Removing A gives BC, but in the adjusted
+    # order BCA the shorter prefix B has the same value as BC.
+    def objective(x):
+        a, b, c = x.double().T
+        return -2 * b * (1 - a) - a * b * c, 0
+
+    fn = SetFnReduction(objective, EneReductionMap(k=2, n=3, device=torch.device("cpu")))
+    X = torch.tensor([[0.9], [0.6], [0.2]], dtype=torch.float64)
+    result = pgm_lovasz_set(fn, X, num_steps=1, L=100., local_search=True)
+    best, _, values, filtered, _, _, sets, _, _, best_x, points = result
+    assert values == filtered == [-1., -2.]
+    torch.testing.assert_close(best, (torch.tensor([1]), torch.tensor([0])))
+    torch.testing.assert_close(sets[1], best)
+    torch.testing.assert_close(best_x, torch.tensor([0, 1, 0]))
+    torch.testing.assert_close(points[1], best_x)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_pgm_unfiltered_histories_agree_despite_neighbor_roundoff(dtype):
+    # B and BC tie on the adjusted chain, but removing A from ABC can
+    # give BC a slightly lower value through floating-point roundoff.
+    Q = torch.tensor([[0.4, 0., -0.1], [0., -0.4, -0.2], [-0.1, -0.2, 0.4]], dtype=dtype)
+    fn = QuadraticSetFn(Q, n=1, b=3, dtype=dtype)
+    X = torch.tensor([[0.9, 0.6, 0.3]], dtype=dtype)
+    result = pgm_lovasz_set(fn, X, num_steps=1, L=100., enable_trimming=False, local_search=True)
+
+    best, _, values, filtered, _, _, sets = result[:7]
+    assert values == filtered
+    torch.testing.assert_close(best, (torch.tensor([0]), torch.tensor([1])))
+    torch.testing.assert_close(sets[1], best)
+
+
+@pytest.mark.parametrize("filter_name", ["filter_prefixes", "filter_neighbors"])
+def test_pgm_local_search_requires_paired_filters(filter_name):
+    fn = ModularSetFn(torch.zeros(1, 1))
+    with pytest.raises(AssertionError, match="Provide both filters or neither"):
+        pgm_lovasz_set(fn, torch.zeros(1, 1), num_steps=0, L=1., local_search=True, **{filter_name: lambda _: []})
+
+
+@pytest.mark.parametrize("filter_fn", [None, lambda x: (x.sum(dim=1) == 3).nonzero().flatten().tolist()])
+def test_pgm_local_search_uses_both_prefixes_and_projects_from_original_point(filter_fn):
+    # Rounding order A, B, C, D. The best neighbor of A is AD, but the
+    # adjusted greedy order A, D, B, C also evaluates the better prefix ADB.
+    A, B, C, D = 2, 3, 0, 1
+
+    def objective(x):
+        a, b, c, d = x[:, [A, B, C, D]].double().T
+        return -a - a * d * (1 - c) * (1 + 2 * b), 7 * len(x)
+
+    fn = SetFnReduction(objective, EneReductionMap(k=2, n=4, device=torch.device("cpu")))
+    X = torch.tensor([[0.5], [0.1], [0.8], [0.5]], dtype=torch.float64)
+    # D wins ordinary ties over A, and B wins over C.
+    priority = torch.tensor([[0], [3], [1], [2]])
+    with patch.object(fn, "subgradient_lovasz_extension", wraps=fn.subgradient_lovasz_extension) as grad:
+        result = pgm_lovasz_set(
+            fn, X, num_steps=2, L=20., tie_break=priority, local_search=True,
+            filter_prefixes=make_lattice_prefix_filter(filter_fn),
+            filter_neighbors=make_lattice_filter(filter_fn),
+        )
+
+    best, point, values, filtered, continuous, _, sets, _, flops, best_x, points = result
+    assert values == [-1., -4., -4.]
+    assert flops == [28, 3 * 28, 3 * 28]
+    assert grad.call_count == 5
+    X1 = X.clone()
+    X1[A] = 0.9
+    X_tilde = X1.clone()
+    X_tilde[D] = 0.9
+    torch.testing.assert_close(point, X_tilde)
+    torch.testing.assert_close(grad.call_args_list[2].args[0], X_tilde)
+    s = torch.tensor([[3.], [-1.], [-1.], [-2.]], dtype=torch.float64)
+    X2 = X1 - 0.1 / sqrt(2) * s
+    torch.testing.assert_close(grad.call_args_list[3].args[0], X2)
+    X2_tilde = X2.clone()
+    X2_tilde[D] = X2[A]
+    torch.testing.assert_close(grad.call_args_list[4].args[0], X2_tilde)
+    assert continuous == pytest.approx([-0.8, -1.3, (X2_tilde * s).sum().item()])
+    assert best[0].tolist() == [A, D, B]
+    torch.testing.assert_close(best_x, torch.tensor([0, 1, 1, 1]))
+    # Both adjusted chains expose the three-element prefix ADB.
+    assert filtered == values
+    for t in (1, 2):
+        torch.testing.assert_close(sets[t], best)
+        torch.testing.assert_close(points[t], best_x)
+
+
+@pytest.mark.parametrize("weight_d", [2., 0., -2.])
+def test_pgm_filtered_neighbor_requires_unfiltered_improvement(weight_d):
+    # A is the best prefix. Only AB and AC are eligible, and AC is better.
+    # AD improves on A only for negative weight_d and is never eligible.
+    weights = torch.tensor([-5., 4., 1., weight_d], dtype=torch.float64)
+
+    def objective(x):
+        return x.double() @ weights, 7 * len(x)
+
+    def retain(points):
+        return ((points.sum(dim=1) == 2) & (points[:, 3] == 0)).nonzero().flatten().tolist()
+
+    fn = SetFnReduction(objective, EneReductionMap(k=2, n=4, device=torch.device("cpu")))
+    result = pgm_lovasz_set(
+        fn, torch.tensor([[0.8], [0.6], [0.4], [0.2]]), num_steps=1, L=200., local_search=True,
+        filter_prefixes=make_lattice_prefix_filter(retain, filter_zero=True),
+        filter_neighbors=make_lattice_filter(retain, filter_zero=True),
+    )
+
+    assert result[2] == [-5., -5. + min(0., weight_d)]
+    expected = torch.tensor([1, 0, 1, 0] if weight_d < 0 else [1, 1, 0, 0])
+    assert result[3] == [-1., -4. if weight_d < 0 else -1.]
+    torch.testing.assert_close(result[6][1][0], expected.nonzero().flatten())
+    torch.testing.assert_close(result[10][1], expected)
+    assert result[8] == [28, 84 if weight_d < 0 else 56]
+
+
+def test_pgm_rejected_neighbors_do_not_replace_filtered_prefix():
+    fn = ModularSetFn(torch.tensor([[2., -1.]]))
+    result = pgm_lovasz_set(
+        fn, torch.tensor([[0.9, 0.1]]), num_steps=1, L=100., enable_trimming=False,
+        local_search=True, filter_prefixes=lambda _: [0], filter_neighbors=lambda _: [],
+    )
+    assert result[2] == [0., -1.]
+    assert result[3] == [0., 0.]
+    assert result[6][1][0].numel() == 0
+
+
+@pytest.mark.parametrize("local_search", [False, True])
+def test_pgm_local_search_keeps_rounding_order_on_ties(local_search):
+    fn = ModularSetFn(torch.zeros(2, 2))
+    with patch.object(fn, "get_best_neighbors", wraps=fn.get_best_neighbors) as search, \
+         patch.object(fn, "eval_chain", wraps=fn.eval_chain) as chain:
+        result = pgm_lovasz_set(
+            fn, torch.ones(2, 2), num_steps=3, L=1., tie_break="random",
+            local_search=local_search, enable_trimming=False,
+        )
+    assert search.call_count == (3 if local_search else 0)
+    assert chain.call_count == 4
+    assert all(rows.numel() == 0 for rows, _ in result[6])
 
 
 @pytest.mark.parametrize("enable_trimming", [False, True])
