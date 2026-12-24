@@ -62,7 +62,9 @@ class QuadraticLatticeFn(SequentialLatticeFunction):
             new_sum = self._sum_x + weight
             new_val = 0.5 * self.Q * new_sum**2
         else:
-            new_val = self.current_val + weight * (self.Q[i, :] * self.current_x).sum() + 0.5 * weight**2 * self.Q[i, i]
+            # Combine the marginal terms first so a zero change preserves the current value.
+            marginal = weight * (self.Q[i, :] * self.current_x).sum() + 0.5 * weight**2 * self.Q[i, i]
+            new_val = self.current_val + marginal
         return new_val, new_x, 0
 
     # new_sum already computed in add/remove, so it's a bit inefficient to recompute it in add_update/remove_update,
@@ -120,8 +122,8 @@ class EmbeddingQuadraticLatticeFn(QuadraticLatticeFn):
         self._assert_in_Vn(new_x[i])
         delta_p = self.embedding_projections[new_x[i]] - self.embedding_projections[self.current_x[i]]
         current_p = self._projections(self.current_x)
-        new_val = self.current_val + delta_p * (self.Q[i, :] * (current_p - self.p_0)).sum() + 0.5 * delta_p**2 * self.Q[i, i]
-        return new_val, new_x, 0
+        marginal = delta_p * (self.Q[i, :] * (current_p - self.p_0)).sum() + 0.5 * delta_p**2 * self.Q[i, i]
+        return self.current_val + marginal, new_x, 0
 
 
 

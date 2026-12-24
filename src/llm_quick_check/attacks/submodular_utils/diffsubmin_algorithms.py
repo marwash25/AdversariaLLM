@@ -281,7 +281,7 @@ def pgm_lovasz_set(
         X_tilde = X
         if local_search and iter > 0:
             best_neighbor, best_neighbor_filtered, flops_neighbors = F_set.get_best_neighbors(
-                round_unfiltered[1], filter_neighbors=filter_neighbors,
+                round_unfiltered[1], filter_neighbors=filter_neighbors, F_S=round_unfiltered[0],
             )
             flops_iter += flops_neighbors
             if best_neighbor[0] < round_unfiltered[0]: #F_best_neighbor < F_round
@@ -581,7 +581,7 @@ def dca_dsm(
 
         if prev_cont_value - continuous_obj_values[result_idx] <= outer_tol:
             unfiltered, filtered, flops_local_search = F_set.get_best_neighbors(
-                S_round, filter_neighbors, set_neighbors_only=False, x=x_round
+                S_round, filter_neighbors, set_neighbors_only=False, x=x_round, F_S=F_round
             )
             F_best_neighbor, S_best_neighbor, _ = unfiltered
             F_best_neighbor_filtered, _, best_neighbor_filtered = filtered

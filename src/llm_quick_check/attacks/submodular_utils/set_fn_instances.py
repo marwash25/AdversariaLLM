@@ -32,9 +32,12 @@ class ZeroSetFn(SequentialSetFunction):
     def _eval_chain(self, order: tuple[Tensor, Tensor]) -> tuple[Tensor, int, None]:
         return torch.zeros(order[0].numel(), dtype=self.dtype, device=self.device), 0, None
 
-    def _eval_neighbor_marginals(self, S: tuple[Tensor, Tensor]) -> tuple[Tensor, int, Tensor]:
-        zero = torch.zeros((), dtype=self.dtype, device=self.device)
-        return zero.expand(self.n, self.b), 0, zero
+    def _eval_neighbor_marginals(
+        self, S: tuple[Tensor, Tensor], F_S: Tensor | None = None, return_F_S: bool = True,
+    ) -> tuple[Tensor, int, Tensor | None]:
+        if F_S is None:
+            F_S = torch.zeros((), dtype=self.dtype, device=self.device)
+        return F_S.expand(self.n, self.b), 0, F_S if return_F_S else None
 
     def _eval_singletons(self) -> tuple[Tensor, int]:
         return torch.zeros((self.n, self.b), dtype=self.dtype, device=self.device), 0
@@ -75,11 +78,15 @@ class ModularSetFn(SequentialSetFunction):
         rows, cols = order
         return self.W[rows, cols].cumsum(0), 0, None
 
-    def _eval_neighbor_marginals(self, S: tuple[Tensor, Tensor]) -> tuple[Tensor, int, Tensor]:
+    def _eval_neighbor_marginals(
+        self, S: tuple[Tensor, Tensor], F_S: Tensor | None = None, return_F_S: bool = True,
+    ) -> tuple[Tensor, int, Tensor | None]:
         weights_in_S = self.W[S]
         marginals = self.W.clone()
         marginals[S] = -weights_in_S
-        return marginals, 0, weights_in_S.sum()
+        if F_S is None and return_F_S:
+            F_S = weights_in_S.sum()
+        return marginals, 0, F_S if return_F_S else None
 
     def _eval_singletons(self) -> tuple[Tensor, int]:
         return self.W, 0
@@ -161,17 +168,20 @@ class QuadraticSetFn(SequentialSetFunction):
         marginals = self._half_diag[flat_order] + Q_order.tril(diagonal=-1).sum(dim=1)
         return marginals.cumsum(0), 0, None
 
-    def _eval_neighbor_marginals(self, S: tuple[Tensor, Tensor]) -> tuple[Tensor, int, Tensor]:
+    def _eval_neighbor_marginals(
+        self, S: tuple[Tensor, Tensor], F_S: Tensor | None = None, return_F_S: bool = True,
+    ) -> tuple[Tensor, int, Tensor | None]:
         # Sum off-diagonal interactions with S before adding the diagonal term.
         idx = S[0] * self.b + S[1]
         selected_rows = self.Q[idx]
         selected_rows[torch.arange(idx.numel(), device=self.device), idx] = 0
         interactions = selected_rows.sum(dim=0)
-        # Summing over S counts each off-diagonal pair in S twice.
-        F_S = self._half_diag[idx].sum() + 0.5 * interactions[idx].sum()
+        if F_S is None and return_F_S:
+            # Summing over S counts each off-diagonal pair in S twice.
+            F_S = self._half_diag[idx].sum() + 0.5 * interactions[idx].sum()
         marginals = self._half_diag + interactions
         marginals[idx] = -marginals[idx]
-        return marginals.reshape(self.n, self.b), 0, F_S
+        return marginals.reshape(self.n, self.b), 0, F_S if return_F_S else None
 
     def _eval_singletons(self) -> tuple[Tensor, int]:
         return self._half_diag.reshape(self.n, self.b), 0
@@ -237,11 +247,15 @@ class SquaredCardinalitySetFn(SequentialSetFunction):
         )
         return 0.5 * self.a * cardinalities.square(), 0, None
 
-    def _eval_neighbor_marginals(self, S: tuple[Tensor, Tensor]) -> tuple[Tensor, int, Tensor]:
+    def _eval_neighbor_marginals(
+        self, S: tuple[Tensor, Tensor], F_S: Tensor | None = None, return_F_S: bool = True,
+    ) -> tuple[Tensor, int, Tensor | None]:
         size = S[0].numel()
         marginals = (self.a * (size + 0.5)).expand(self.n, self.b).clone()
         marginals[S] = -self.a * (size - 0.5)
-        return marginals, 0, 0.5 * self.a * size**2
+        if F_S is None and return_F_S:
+            F_S = 0.5 * self.a * size**2
+        return marginals, 0, F_S if return_F_S else None
 
     def _eval_singletons(self) -> tuple[Tensor, int]:
         return (0.5 * self.a).expand(self.n, self.b), 0
@@ -292,12 +306,16 @@ class CardinalityCutSetFn(SequentialSetFunction):
         values = 0.5 * self.a * cardinalities * (self.n * self.b - cardinalities)
         return values, 0, None
 
-    def _eval_neighbor_marginals(self, S: tuple[Tensor, Tensor]) -> tuple[Tensor, int, Tensor]:
+    def _eval_neighbor_marginals(
+        self, S: tuple[Tensor, Tensor], F_S: Tensor | None = None, return_F_S: bool = True,
+    ) -> tuple[Tensor, int, Tensor | None]:
         size = S[0].numel()
         m = self.n * self.b
         marginals = (self.a * (0.5 * (m - 1) - size)).expand(self.n, self.b).clone()
         marginals[S] = self.a * (size - 0.5 * (m + 1))
-        return marginals, 0, 0.5 * self.a * size * (m - size)
+        if F_S is None and return_F_S:
+            F_S = 0.5 * self.a * size * (m - size)
+        return marginals, 0, F_S if return_F_S else None
 
     def _eval_singletons(self) -> tuple[Tensor, int]:
         return (0.5 * self.a * (self.n * self.b - 1)).expand(self.n, self.b), 0

@@ -10,6 +10,7 @@ from llm_quick_check.attacks.submodular_utils import (
     EneReductionMap,
     LinearCombinationSetFn,
     ModularSetFn,
+    QuadraticLatticeFn,
     QuadraticSetFn,
     SetFnReduction,
     make_lattice_filter,
@@ -103,6 +104,22 @@ def test_pgm_prefers_first_adjusted_prefix_tied_with_best_neighbor():
     torch.testing.assert_close(sets[1], best)
     torch.testing.assert_close(best_x, torch.tensor([0, 1, 0]))
     torch.testing.assert_close(points[1], best_x)
+
+
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize("dtype, diag", [(torch.float32, -1.), (torch.float64, -1.6)])
+def test_pgm_zero_marginal_does_not_trigger_adjusted_chain(dtype, diag, combined):
+    # ABC rounds to the full set. Removing A has zero marginal, but a fresh
+    # sum for F(ABC) rounds below its chain value.
+    Q = torch.tensor([[0.2, -0.1, 0.], [-0.1, -0.4, 0.], [0., 0., diag]], dtype=dtype)
+    fn = QuadraticSetFn(Q, n=1, b=3, dtype=dtype)
+    if combined:
+        modular = ModularSetFn(torch.tensor([[0., -0.125, 0.]]), dtype=dtype)
+        fn = LinearCombinationSetFn([fn, modular], [1., 2.])
+    X = torch.tensor([[0.9, 0.6, 0.3]], dtype=dtype)
+    with patch.object(fn, "subgradient_lovasz_extension", wraps=fn.subgradient_lovasz_extension) as subgradient:
+        pgm_lovasz_set(fn, X, num_steps=2, L=100., enable_trimming=False, local_search=True)
+    assert subgradient.call_count == 3  # Initialization and two projected steps.
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -452,6 +469,20 @@ def test_dca_step_size_counts_actual_updates_after_early_stopping(reset_step_siz
     assert inner_gaps == [[], [2., 0.], [1., 0.]]
     eta = 1. if reset_step_size else 1 / sqrt(2)
     assert inner_values[2] == pytest.approx([0., abs(2 * eta - 1) - 1])
+
+
+def test_dca_zero_marginal_does_not_restart():
+    # Removing the first coordinate leaves F unchanged at -0.2.
+    Q = torch.tensor([[0.2, -0.1, 0.], [-0.1, -0.2, 0.], [0., 0., -0.2]], dtype=torch.float64)
+    mapping = EneReductionMap(k=2, n=3, device=torch.device("cpu"))
+    F = SetFnReduction(QuadraticLatticeFn(Q, k=2), mapping)
+    F.is_submodular = True
+    H = ModularSetFn(torch.zeros(3, 1))
+    result = dca_dsm(
+        F, F, H, torch.ones(3, dtype=torch.long), num_outer_steps=3, num_inner_steps=0,
+        inner_solver="pgm", L="normalize",
+    )
+    assert result[0] == [-0.2, -0.2]
 
 
 def test_dca_restarts_from_unrestricted_neighbor_outside_set_neighborhood():
