@@ -160,7 +160,8 @@ def pgm_lovasz_set(
         If a float, it is used as the Lipschitz constant of f_L, with eta = D / (L sqrt(step_offset + t + 1)) and D = sqrt(n b).
         If 'L_bound', compute L with F_set.lovasz_L_bound().
         If 'normalize', normalize the subgradient (L = ||s||).
-        If 'polyak', use the Polyak step size eta = (f_L(X^t) - best dual value) / ||s||^2.
+        If 'polyak', use the Polyak step size eta = (f_L(X^t) - best dual value) / ||s||^2. Don't use if F_set is not submodular.
+        TODO: add option to provide estimate of f_L^* to use instead as heuristic when not submodular.
         tie_break: Determines how ties in the sorting used by Edmonds' greedy algorithm are broken.
         If "random", a new random permutation is drawn at each iteration. If a Tensor of shape (n, b),
         it is used as a fixed tie-breaking order at every iteration. If None, ties are broken by the original order.
@@ -243,6 +244,11 @@ def pgm_lovasz_set(
         elif L == "normalize":
             normalize = True
         elif L == "polyak":
+            if not F_set.is_submodular:
+                logging.warning(
+                    "F_set is not known to be submodular. Polyak step sizes may be negative "
+                    "because the dual value may exceed the current objective."
+                )
             polyak = True
             max_dual_value = -inf
         else:
