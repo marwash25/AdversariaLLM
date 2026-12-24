@@ -88,6 +88,28 @@ def test_pgm_local_search_after_final_projection(weights, rounded_value, changed
     assert gaps == [1., 0.]
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("gain, accept", [(5e-7, False), (1e-6, False), (2e-6, True)])
+def test_local_search_requires_improvement_above_tolerance(dtype, gain, accept):
+    # Both chains round to the empty set. Adding the second element alone improves it by gain.
+    weights = torch.tensor([1., -gain], dtype=dtype)
+    mapping = EneReductionMap(k=2, n=2, device=torch.device("cpu"))
+    F = SetFnReduction(lambda x: (x.to(dtype) @ weights, 0), mapping, dtype=dtype)
+    F.is_submodular = True
+    H = ModularSetFn(torch.zeros(2, 1), dtype=dtype)
+    pgm = pgm_lovasz_set(
+        F, torch.tensor([[0.8], [0.2]], dtype=dtype), num_steps=1, L=100.,
+        enable_trimming=False, local_search=True,
+    )
+    dca = dca_dsm(
+        F, F, H, torch.zeros(2, dtype=torch.long), num_outer_steps=1, num_inner_steps=0,
+        inner_solver="pgm", L="normalize",
+    )
+    expected = [0., weights[1].item() if accept else 0.]
+    assert pgm[2] == pgm[3] == expected
+    assert dca[0] == dca[1] == expected
+
+
 def test_pgm_prefers_first_adjusted_prefix_tied_with_best_neighbor():
     # ABC rounds to the full set. Removing A gives BC, but in the adjusted
     # order BCA the shorter prefix B has the same value as BC.

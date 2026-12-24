@@ -17,6 +17,8 @@ from .set_fn_instances import ModularSetFn
 from .set_functions import LinearCombinationSetFn, SetFunction
 
 
+_tol = 1e-6
+
 
 def make_lattice_filter(
     filter_fn: Callable[[Tensor], list[int]] | None = None, filter_zero: bool = False
@@ -170,12 +172,13 @@ def pgm_lovasz_set(
         is True. Defaults to True; ignored for functions not known to be submodular.
         step_offset: Number of previous updates to count in the step-size schedule.
         Dual averaging starts fresh on each call. Polyak steps ignore this offset.
-        local_search: At each iteration, a local search from rounded set. If best neighbor is better,
-        compute the next subgradient at an adjusted point X_tilde^t where both sets are prefixes.
-        Filtering only affects the reported solutions.
+        local_search: After each PGM update, check if any neighbors of the rounded set
+        lowers the objective by more than _tol, then compute the subgradient at an adjusted 
+        point X_tilde^t where both sets are prefixes. 
         filter_neighbors: Optional callback taking neighbor auxiliary data and returning
         eligible zero-based neighbor indices. When local_search=True, provide both
-        filter_prefixes and filter_neighbors or neither.
+        filter_prefixes and filter_neighbors or neither. 
+        Filtering only affects the reported solutions.
 
     Returns:
         best_discrete_sol: Tuple (rows, cols) of long tensors, the unfiltered set with the lowest
@@ -284,7 +287,7 @@ def pgm_lovasz_set(
                 round_unfiltered[1], filter_neighbors=filter_neighbors, F_S=round_unfiltered[0],
             )
             flops_iter += flops_neighbors
-            if best_neighbor[0] < round_unfiltered[0]: #F_best_neighbor < F_round
+            if best_neighbor[0] < round_unfiltered[0] - _tol:
                 logging.info(
                     "Local search found a better neighbor at PGM iteration %d. Objective decreased from %s to %s.",
                     iter, round_unfiltered[0], best_neighbor[0],
@@ -415,7 +418,7 @@ def dca_dsm(
     At each outer step, h_L is linearized at the current iterate X using a subgradient s of h_L, and the
     resulting convex upper bound f_upperbd(X) = g_L(X) - <s, X> on f_L is (approximately) minimized by the
     inner solver, warm started at X. At convergence, the algorithm restarts from the best neighbor of the
-    current discrete solution, or stops if the current solution is already a local min.
+    current discrete solution only if it lowers the discrete objective by more than _tol.
 
     Args:
         F_set: SetFnReduction instance for F. 
@@ -516,8 +519,12 @@ def dca_dsm(
             prev_cont_value = inner_continuous_values[result_idx][0] # f_L_upperbd(X) = g_L(X) - <subgrad_H, X> = g_L(X) - h_L(X) = f_L(X)
             # X.float() is needed to avoid assertion being triggered due to difference between batched and single cross entropy loss evaluations,
             # since inner_continuous_values is set to Fvalues[nnz-1] in pgm while lovasz_extension(X) returns F_set(S) if X is of type long.
-            assert isclose(prev_cont_value,  (continuous_obj_values[result_idx-1] if iter > 0 else  F_set.lovasz_extension(X.float())), rel_tol=1e-6, abs_tol=1e-6), \
-            "prev_cont_value should match the continuous obj value of the previous outer step." # TODO: remove the check for iter==0 when done debugging
+            # TODO: remove the check for iter==0 when done debugging
+            assert isclose(
+                prev_cont_value,
+                continuous_obj_values[result_idx - 1] if iter > 0 else F_set.lovasz_extension(X.float()),
+                rel_tol=_tol, abs_tol=_tol,
+            ), "prev_cont_value should match the continuous obj value of the previous outer step."
 
 
         elif inner_solver == "mnp":
@@ -589,7 +596,7 @@ def dca_dsm(
             times[result_idx] = time.time() - time_start - (times[0] if iter == 0 else 0.0)
             flops[result_idx] += flops_local_search
 
-            if F_best_neighbor < F_round:
+            if F_best_neighbor < F_round - _tol:
                 restart_message = (
                     f"DCA converged after {result_idx} outer steps but not to a local min, restarting"
                     if outer_tol != inf else "Restarting"
