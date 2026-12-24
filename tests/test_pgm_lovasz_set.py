@@ -145,18 +145,24 @@ def test_pgm_zero_marginal_does_not_trigger_adjusted_chain(dtype, diag, combined
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_pgm_unfiltered_histories_agree_despite_neighbor_roundoff(dtype):
+@pytest.mark.parametrize("prefixes, expected_cols", [(None, [1]), ([0, 1, 2, 3], [1]), ([2, 3], [1, 2])])
+def test_pgm_prefers_eligible_adjusted_minimum_despite_neighbor_roundoff(dtype, prefixes, expected_cols):
     # B and BC tie on the adjusted chain, but removing A from ABC can
     # give BC a slightly lower value through floating-point roundoff.
     Q = torch.tensor([[0.4, 0., -0.1], [0., -0.4, -0.2], [-0.1, -0.2, 0.4]], dtype=dtype)
     fn = QuadraticSetFn(Q, n=1, b=3, dtype=dtype)
     X = torch.tensor([[0.9, 0.6, 0.3]], dtype=dtype)
-    result = pgm_lovasz_set(fn, X, num_steps=1, L=100., enable_trimming=False, local_search=True)
+    # All neighbors of ABC have size two, so even the size >= 2 filter keeps them all.
+    result = pgm_lovasz_set(
+        fn, X, num_steps=1, L=100., enable_trimming=False, local_search=True,
+        filter_prefixes=None if prefixes is None else lambda _: prefixes,
+        filter_neighbors=None if prefixes is None else lambda _: [0, 1, 2],
+    )
 
     best, _, values, filtered, _, _, sets = result[:7]
     assert values == filtered
     torch.testing.assert_close(best, (torch.tensor([0]), torch.tensor([1])))
-    torch.testing.assert_close(sets[1], best)
+    assert sets[1][1].tolist() == expected_cols
 
 
 @pytest.mark.parametrize("filter_name", ["filter_prefixes", "filter_neighbors"])

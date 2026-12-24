@@ -298,18 +298,19 @@ def pgm_lovasz_set(
                     X_tilde, tie_breaker_tilde
                 )
                 flops_iter += flops_ls_subgrad
-                # Rounding X_tilde^t reuses the chain values and in exact arithmetic satisfies
+                # Rounding X_tilde^t reuses the chain values and satisfies
                 # F(Round(X_tilde^t)) <= F(best_neighbor) < F(Round(X^t))
                 # since best_neighbor is a prefix of X_tilde.
                 round_unfiltered, round_tilde_filtered = F_set.round_lovasz_extension(
                     order=order, Fvalues=Fvalues, auxiliary_input=auxiliary_data,
                     filter_prefixes=filter_prefixes,
                 )
-                if filter_prefixes is None:
-                    # Chain and neighbor evaluations of the same set can differ by roundoff.
-                    round_filtered = round_unfiltered
+                # Explicitly select unfiltered prefix if eligible to avoid 
+                # selecting neighbor due to numerical error
+                if round_tilde_filtered[0] == round_unfiltered[0]:
+                    round_filtered = round_tilde_filtered
                 else:
-                    round_filtered = min(round_filtered, round_tilde_filtered, best_neighbor_filtered, key=lambda result: result[0])
+                    round_filtered = min(round_tilde_filtered, round_filtered, best_neighbor_filtered, key=lambda result: result[0])
         cont_value = F_set.lovasz_extension(X_tilde, subgradient, Fvalues)
         F_round, S_round, auxiliary_round = round_unfiltered
         F_round_filtered, S_round_filtered, auxiliary_round_filtered = round_filtered
