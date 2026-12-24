@@ -402,6 +402,7 @@ dsm:
     num_steps: 3200
     L: "normalize" # "L_bound" or "normalize" or "polyak" or float
     tie_break: null # "random" or null
+    local_search: False
   double_greedy_config:
     randomized: True # false for deterministic; runs one full ground-set pass
     num_trials: 25 # must be 1 if randomized is false

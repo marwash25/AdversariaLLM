@@ -73,6 +73,7 @@ class PGMConfig:
     num_steps: int = 1
     L: float | Literal["L_bound", "normalize", "polyak"] = "normalize"
     tie_break: Literal["random"] | None = None
+    local_search: bool = False
 
 
 @dataclass
@@ -399,10 +400,12 @@ class DSMAttack(Attack):
 
         # reduce to set function
         F_set = EneSubmodularSetFnReduction(F, self.valid_vocab_size, n_optim_tokens, device, dtype=loss_dtype)
-        filter_prefixes = make_lattice_prefix_filter(filter_fn, filter_zero)
 
         # TODO: Standardize optimizer interface
         if self.config.optimizer == "pgm":
+            pgm_config = self.config.pgm_config
+            filter_prefixes = make_lattice_prefix_filter(filter_fn, filter_zero)
+            filter_neighbors = make_lattice_filter(filter_fn, filter_zero) if pgm_config.local_search else None
             # map initial optim_ids to X_init in [0,1]^n x b
             X_init = F_set.map.ints2binary(inv_perm_ids_init)[0].to(dtype=torch.long)
             setup_time = time.time() - t_start
@@ -412,11 +415,14 @@ class DSMAttack(Attack):
             times, flops, _, discrete_sols_filtered = pgm_lovasz_set(
                 F_set,
                 X_init,
-                self.config.pgm_config.num_steps,
-                self.config.pgm_config.L,
-                tie_break=self.config.pgm_config.tie_break,
+                pgm_config.num_steps,
+                pgm_config.L,
+                tie_break=pgm_config.tie_break,
                 gap_tol=None,
+                local_search=pgm_config.local_search,
+                F_opt_estimate=-loss_0, # will only be used if L = "Polyak"
                 filter_prefixes=filter_prefixes,
+                filter_neighbors=filter_neighbors,
             )
 
         elif self.config.optimizer == "double_greedy":
