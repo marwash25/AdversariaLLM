@@ -185,7 +185,7 @@ class LatticeFunction(ABC):
 
     def eval_neighbors(
         self, x: Tensor, weights: Tensor, x_neighbors: Tensor | None = None,
-        *, moves: tuple[Tensor, Tensor] | None = None,
+        moves: tuple[Tensor, Tensor] | None = None, F_x: float | Tensor | None = None,
     ) -> tuple[Tensor, int, Tensor]:
         """Evaluate F at neighbors x ± weights[j] e_i in V^n.
 
@@ -207,6 +207,7 @@ class LatticeFunction(ABC):
                 both in ascending order.
             moves: Optional pair (rows, signed_weights) of 1D long tensors. Move t
                 adds signed_weights[t] to coordinate rows[t] of x.
+            F_x: Optional cached F(x) as a float or scalar tensor.
         Returns:
             Fvalues: Tensor of shape (num_neighbors,) with Fvalues[i] = F(x_neighbors[i]).
             flops: Flop count for the distinct neighbors, int.
@@ -237,7 +238,9 @@ class LatticeFunction(ABC):
             Fvalues, flops = self.eval_batch(x_neighbors)
             return Fvalues, flops, x_neighbors
 
-        Fvalues, flops, evaluated_neighbors = self._eval_neighbors(x, (rows, steps), x_neighbors)
+        if F_x is not None:
+            F_x = torch.as_tensor(F_x, dtype=self.dtype, device=x.device)
+        Fvalues, flops, evaluated_neighbors = self._eval_neighbors(x, (rows, steps), x_neighbors, F_x=F_x)
         assert Fvalues.dtype == self.dtype, f"_eval_neighbors returned {Fvalues.dtype}, expected {self.dtype}"
         assert Fvalues.shape == rows.shape, "_eval_neighbors must return one scalar per neighbor"
         assert Fvalues.device == x.device, "_eval_neighbors must return values on the same device as x"
@@ -256,7 +259,8 @@ class LatticeFunction(ABC):
         return x_neighbors
 
     def _eval_neighbors(
-        self, x: Tensor, moves: tuple[Tensor, Tensor], x_neighbors: Tensor | None = None
+        self, x: Tensor, moves: tuple[Tensor, Tensor], x_neighbors: Tensor | None = None,
+        F_x: Tensor | None = None,
     ) -> tuple[Tensor, int, Tensor]:
         """Evaluate a nonempty batch of neighbors corresponding to distinct moves in the supplied order."""
         if x_neighbors is None:
@@ -389,7 +393,8 @@ class SequentialLatticeFunction(LatticeFunction):
         return Fvalues, flops, x_chain
 
     def _eval_neighbors(
-        self, x: Tensor, moves: tuple[Tensor, Tensor], x_neighbors: Tensor | None = None
+        self, x: Tensor, moves: tuple[Tensor, Tensor], x_neighbors: Tensor | None = None,
+        F_x: Tensor | None = None,
     ) -> tuple[Tensor, int, Tensor]:
         """Evaluate distinct additions and removals with state anchored at x."""
         rows, steps = moves
@@ -397,9 +402,12 @@ class SequentialLatticeFunction(LatticeFunction):
         if build_neighbors:
             x_neighbors = x.new_empty((len(rows), self.n))
 
-        # TODO: add option to provide F(x) so we don't need to recompute it.
-        F_val, flops = self.eval_update(x)
-        Fvalues = F_val.new_empty(len(rows))
+        if F_x is None:
+            F_x, flops = self.eval_update(x)
+        else:
+            self._set_state(x, F_x)
+            flops = 0
+        Fvalues = F_x.new_empty(len(rows))
         for idx, (i, step) in enumerate(zip(rows.tolist(), steps)):
             if step > 0:
                 new_val, new_x, step_flops = self.add(i, step)
@@ -466,8 +474,10 @@ class LinearCombinationLatticeFn(LinearCombinationMixin[LatticeFunction], Lattic
         )
 
     def _eval_neighbors(
-        self, x: Tensor, moves: tuple[Tensor, Tensor], x_neighbors: Tensor | None = None
+        self, x: Tensor, moves: tuple[Tensor, Tensor], x_neighbors: Tensor | None = None,
+        F_x: Tensor | None = None,
     ) -> tuple[Tensor, int, Tensor]:
+        # The total F_x cannot initialize the individual components.
         # The first component constructs the neighbors; subsequent components share them.
         return self._eval_linear_comb_with_auxiliary(
             lambda F, neighbors: F._eval_neighbors(x, moves, neighbors), x_neighbors

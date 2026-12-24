@@ -406,6 +406,25 @@ def test_reduction_set_neighbors_match_every_bit_flip(map_type, k):
         torch.testing.assert_close(best[2], points[idx])
 
 
+@pytest.mark.parametrize("set_neighbors_only", [True, False])
+@pytest.mark.parametrize("cached", [5., torch.tensor(5., dtype=torch.float32)])
+def test_cached_objective_initializes_neighbor_state_without_evaluating_x(set_neighbors_only, cached):
+    mapping = EneReductionMap(k=4, n=2, device=torch.device("cpu"))
+    lattice_fn = IncrementalQuadratic()
+    fn = SetFnReduction(lattice_fn, mapping)
+    x = torch.tensor([1, 2])
+    S = mapping.ints2set(x[None])[0]
+    expected, _, cost = fn.get_best_neighbors(S, set_neighbors_only=set_neighbors_only)
+
+    lattice_fn.eval_update(torch.zeros_like(x))
+    lattice_fn.batch_inputs.clear()
+    best, _, cached_cost = fn.get_best_neighbors(S, set_neighbors_only=set_neighbors_only, F_S=cached)
+    torch.testing.assert_close(best, expected)
+    torch.testing.assert_close(lattice_fn.current_x, x)
+    torch.testing.assert_close(lattice_fn.current_val, torch.tensor(5., dtype=lattice_fn.dtype))
+    assert not lattice_fn.batch_inputs and cached_cost == cost - 11
+
+
 def test_set_and_unrestricted_neighbors_of_noncanonical_set():
     mapping = EneReductionMap(k=5, n=1, device=torch.device("cpu"))
     fn = SetFnReduction(lambda x: (-x[:, 0].double(), 7 * len(x)), mapping)

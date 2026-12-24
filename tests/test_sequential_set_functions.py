@@ -7,6 +7,7 @@ import torch
 
 from llm_quick_check.attacks.submodular_utils import (
     CardinalityCutSetFn,
+    LinearCombinationSetFn,
     ModularSetFn,
     QuadraticSetFn,
     SequentialSetFunction,
@@ -38,8 +39,8 @@ class SequentialQuadratic(SequentialSetFunction):
 class CachedQuadratic(SequentialQuadratic):
     """Exercise subclass caches using Q @ 1_S for incremental evaluation."""
 
-    def init_state(self, S):
-        state, flops = super().init_state(S)
+    def init_state(self, S, F_S=None):
+        state, flops = super().init_state(S, F_S=F_S)
         idx = state.S[0] * self.b + state.S[1]
         cache = self.fn.Q[:, idx].sum(dim=1)
         # Distinct test cost verifies that initialization work is counted.
@@ -196,6 +197,43 @@ def test_neighbor_queries_use_one_state_and_preserve_S(cls, size):
     assert flops == (18 + 4 * 3 if cls is CachedQuadratic else 11 + 4 * 11)
     torch.testing.assert_close(S, original)
 
+    F_S, _ = fn.eval_single(S)
+    best, filtered, cached_flops = fn.get_best_neighbors(S, lambda _: [1], F_S=F_S.item())
+    assert best[0] == expected.min().item() and filtered[0] == expected[1].item()
+    assert cached_flops == flops - 11  # Only the evaluation at S is skipped.
+
+    for cached, cost in [(None, flops), (F_S, cached_flops)]:
+        changes, query_flops, value = fn._eval_neighbor_marginals(S, F_S=cached, return_F_S=False)
+        torch.testing.assert_close(changes.flatten(), expected - F_S)
+        assert value is None and query_flops == cost
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_cached_objective_reaches_neighbor_evaluation_as_scalar_tensor(dtype):
+    weights = torch.tensor([[-1. - 2.**-40, 0.]], dtype=dtype)
+    fn = ModularSetFn(weights, dtype=dtype)
+    S = torch.tensor([0]), torch.tensor([0])
+    F_S = weights[0, 0]
+    for cached in (F_S.item(), F_S):
+        with patch.object(fn, "_eval_neighbors", wraps=fn._eval_neighbors) as evaluate:
+            best, _, _ = fn.get_best_neighbors(S, F_S=cached)
+        value = evaluate.call_args.kwargs["F_S"]
+        torch.testing.assert_close(value, F_S, rtol=0, atol=0)
+        assert best[0] == F_S.item()
+
+
+def test_cached_combination_skips_component_objectives():
+    first = ModularSetFn(torch.tensor([[3., -1., 2.]]))
+    second = ModularSetFn(torch.tensor([[1., 2., 4.]]))
+    fn = LinearCombinationSetFn([first, second], [2., -1.])
+    S = torch.tensor([0]), torch.tensor([0])
+    expected, _, _ = fn._eval_neighbors(S)
+    # Modular marginals only require indexing. Summing the selected weights computes F_i(S).
+    with patch.object(torch.Tensor, "sum", side_effect=AssertionError("recomputed component objective")):
+        values, flops, _ = fn._eval_neighbors(S, F_S=expected.new_tensor(5.))
+    torch.testing.assert_close(values, expected)
+    assert flops == 0
+
 
 @pytest.mark.parametrize("query", [False, True])
 def test_default_queries_and_updates_reject_invalid_membership(query):
@@ -248,6 +286,10 @@ def test_instances_incremental_moves_match_all_subset_differences(kind, shape, d
         torch.testing.assert_close(F_S, values[mask])
         torch.testing.assert_close(marginals, (expected_neighbors - values[mask]).reshape(n, b))
         assert flops == 0
+        for cached in (None, F_S):
+            changes, flops, skipped = fn._eval_neighbor_marginals(S, F_S=cached, return_F_S=False)
+            torch.testing.assert_close(changes, marginals)
+            assert skipped is None and flops == 0
         neighbors, flops, auxiliary = fn._eval_neighbors(S)
         torch.testing.assert_close(neighbors, expected_neighbors)
         assert flops == 0 and auxiliary is None

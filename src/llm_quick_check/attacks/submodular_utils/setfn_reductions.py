@@ -261,7 +261,7 @@ class SetFnReduction(SetFunction):
 
     def _eval_neighbors(
         self, S: tuple[Tensor, Tensor], S_neighbors: list[tuple[Tensor, Tensor]] | None = None,
-        *, x: Tensor | None = None,
+        F_S: Tensor | None = None, x: Tensor | None = None,
     ) -> tuple[Tensor, int, Tensor]:
         """Evaluate set neighbors via their signed lattice moves in flattened (i, j) order."""
         present = torch.zeros((self.n, self.b), dtype=torch.bool, device=self.device)
@@ -271,13 +271,13 @@ class SetFnReduction(SetFunction):
         rows = torch.arange(self.n, device=self.device).repeat_interleave(self.b)
         weights = self.map.weights
         steps = torch.where(present, -weights, weights).flatten()
-        return self.lattice_fn.eval_neighbors(x, weights, moves=(rows, steps))
+        return self.lattice_fn.eval_neighbors(x, weights, moves=(rows, steps), F_x=F_S)
 
     def get_best_neighbors(
         self,
         S: tuple[Tensor, Tensor],
         filter_neighbors: Callable[[object | None], list[int]] | None = None,
-        *,
+        F_S: float | Tensor | None = None,
         set_neighbors_only: bool = True,
         x: Tensor | None = None,
     ) -> tuple[
@@ -291,6 +291,7 @@ class SetFnReduction(SetFunction):
             S: Tuple (rows, cols) representing a subset of [n] x [b].
             filter_neighbors: Optional callback taking x_neighbors and returning
                 eligible row indices in x_neighbors.
+            F_S: Optional cached F_set(S) = F(x) as a float or scalar tensor.
             set_neighbors_only: If True, add each absent element or remove each present
                 element. Row i*b + j corresponds to (i, j), even for repeated weights.
                 If False, consider all distinct feasible x ± weights[j] e_i, ordered
@@ -304,13 +305,15 @@ class SetFnReduction(SetFunction):
             flops: Flop count for the distinct lattice neighbors, int.
         """
         assert_valid_set(S, n=self.n, b=self.b, device=self.device)
+        if F_S is not None:
+            F_S = torch.as_tensor(F_S, dtype=self.dtype, device=self.device)
         if set_neighbors_only:
-            values, flops, x_neighbors = self._eval_neighbors(S, x=x)
+            values, flops, x_neighbors = self._eval_neighbors(S, x=x, F_S=F_S)
             S_neighbor_at = lambda idx: self._neighbor(S, idx)
         else:
             if x is None:
                 x = self.map.set2ints([S])[0]
-            values, flops, x_neighbors = self.lattice_fn.eval_neighbors(x, self.map.weights)
+            values, flops, x_neighbors = self.lattice_fn.eval_neighbors(x, self.map.weights, F_x=F_S)
             S_neighbor_at = lambda idx: self.map.ints2set(x_neighbors[idx:idx + 1])[0]
 
         unfiltered, filtered = self._select_best_neighbors(

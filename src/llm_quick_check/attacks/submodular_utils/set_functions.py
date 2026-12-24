@@ -443,6 +443,7 @@ class SetFunction(ABC):
         self,
         S: tuple[Tensor, Tensor],
         filter_neighbors: Callable[[object | None], list[int]] | None = None,
+        F_S: float | Tensor | None = None,
     ) -> tuple[
         tuple[float, tuple[Tensor, Tensor], object | None],
         tuple[float, tuple[Tensor, Tensor] | None, object | None],
@@ -458,6 +459,7 @@ class SetFunction(ABC):
             filter_neighbors: Optional callback taking auxiliary_data and returning
                 eligible neighbor indices. Index i * b + j corresponds to adding or
                 removing (i, j).
+            F_S: Optional cached F(S) as a float or scalar tensor.
         Returns:
             unfiltered: (F_min, S_min, auxiliary_output) over all neighbors. Ties select
                 the smallest index. auxiliary_output is the entry of auxiliary_data
@@ -468,8 +470,10 @@ class SetFunction(ABC):
             flops: Flop count for evaluating all neighbors, int.
         """
         assert_valid_set(S, n=self.n, b=self.b, device=self.device)
+        if F_S is not None:
+            F_S = torch.as_tensor(F_S, dtype=self.dtype, device=self.device)
         S_neighbors = []
-        values, flops, auxiliary_data = self._eval_neighbors(S, S_neighbors)
+        values, flops, auxiliary_data = self._eval_neighbors(S, S_neighbors, F_S=F_S)
         assert values.dtype == self.dtype, f"_eval_neighbors returned {values.dtype}, expected {self.dtype}"
         assert values.shape == (self.n * self.b,), "_eval_neighbors must return values for all n * b distinct neighbors"
         S_neighbor_at = lambda idx: S_neighbors[idx] if S_neighbors else self._neighbor(S, idx)
@@ -501,7 +505,8 @@ class SetFunction(ABC):
         return unfiltered, filtered
 
     def _eval_neighbors(
-        self, S: tuple[Tensor, Tensor], S_neighbors: list[tuple[Tensor, Tensor]] | None = None
+        self, S: tuple[Tensor, Tensor], S_neighbors: list[tuple[Tensor, Tensor]] | None = None,
+        F_S: Tensor | None = None,
     ) -> tuple[Tensor, int, Any | None]:
         r"""Evaluate F on the n * b distinct neighbors S ± (i, j) for all (i, j) in [n] x [b]
         in one batch.
@@ -511,6 +516,7 @@ class SetFunction(ABC):
             S_neighbors: Optional list of the n * b neighbors of S in flattened (i, j)
                 order, each represented by (rows, cols). If None, construct a new list.
                 Fill an empty list in place or use a populated list as supplied.
+            F_S: Cached F(S), unused when evaluating neighbors directly not via marginals.
         Returns:
             Fvalues: Tensor of shape (n * b,). For u = (i, j),
                 Fvalues[i * b + j] = F(S ∪ {u}) if u is absent from S,
@@ -577,14 +583,19 @@ class SequentialSetFunction(SetFunction):
     use these methods; override them for a more efficient implentation.
     """
 
-    def init_state(self, S: tuple[Tensor, Tensor]) -> tuple[SetFunctionState, int]:
+    def init_state(
+        self, S: tuple[Tensor, Tensor], F_S: Tensor | None = None,
+    ) -> tuple[SetFunctionState, int]:
         """Return (state, flops), retaining S without copying.
 
-        Evaluate F(S) once to initialize state.value. Override to initialize caches.
+        Use the cached scalar tensor F_S when supplied, otherwise evaluate F(S).
+        Override to initialize additional caches.
         Callers must not mutate S's tensors while the state is in use.
         """
-        value, flops = self.eval_single(S)
-        return SetFunctionState(S, value), flops
+        flops = 0
+        if F_S is None:
+            F_S, flops = self.eval_single(S)
+        return SetFunctionState(S, F_S), flops
 
     def add_marginal(self, state: SetFunctionState, u: tuple[int, int]) -> tuple[Tensor, int]:
         """Return (F(S U {u}) - F(S), flops) without changing state; u must not be in S."""
@@ -631,13 +642,16 @@ class SequentialSetFunction(SetFunction):
             flops += step_flops
         return values, flops, None
 
-    def _eval_neighbor_marginals(self, S: tuple[Tensor, Tensor]) -> tuple[Tensor, int, Tensor]:
-        """Return the (n, b) matrix of marginals F(S ± (i, j)) - F(S), total flops, and F(S).
+    def _eval_neighbor_marginals(
+        self, S: tuple[Tensor, Tensor], F_S: Tensor | None = None, return_F_S: bool = True,
+    ) -> tuple[Tensor, int, Tensor | None]:
+        """Return the (n, b) matrix of marginals F(S ± (i, j)) - F(S), total flops, and optionally F(S).
 
         Entry (i, j) is the change in F from removing (i, j) if present or adding it if absent.
+        If return_F_S=False, the third result is None. 
         Flops include initializing the state at S and querying all marginals.
         """
-        state, flops = self.init_state(S)
+        state, flops = self.init_state(S, F_S=F_S)
         if S[0].numel() == self.n * self.b:
             # S is the ground set, all moves are removals
             queries = [[self.remove_marginal] * self.b] * self.n
@@ -652,19 +666,20 @@ class SequentialSetFunction(SetFunction):
                 marginal, step_flops = queries[i][j](state, (i, j))
                 marginals[i, j] = marginal
                 flops += step_flops
-        return marginals, flops, state.value
+        return marginals, flops, state.value if return_F_S else None
 
     def _eval_neighbors(
-        self, S: tuple[Tensor, Tensor], S_neighbors: list[tuple[Tensor, Tensor]] | None = None
+        self, S: tuple[Tensor, Tensor], S_neighbors: list[tuple[Tensor, Tensor]] | None = None,
+        F_S: Tensor | None = None,
     ) -> tuple[Tensor, int, None]:
-        marginals, flops, F_S = self._eval_neighbor_marginals(S)
-        return F_S + marginals.flatten(), flops, None
+        marginals, flops, value = self._eval_neighbor_marginals(S, F_S=F_S)
+        return value + marginals.flatten(), flops, None
 
     def _eval_singletons_removal_marginals(self) -> tuple[Tensor, int]:
         r"""Return F(U) - F(U \ {u}), the negative of each remove_marginal."""
         indices = torch.arange(self.n * self.b, device=self.device)
         ground_set = (indices // self.b, indices % self.b)
-        marginals, flops, _ = self._eval_neighbor_marginals(ground_set)
+        marginals, flops, _ = self._eval_neighbor_marginals(ground_set, return_F_S=False)
         return -marginals, flops
 
 
@@ -769,9 +784,16 @@ class LinearCombinationSetFn(LinearCombinationMixin[SetFunction], SetFunction):
         )
 
     def _eval_neighbors(
-        self, S: tuple[Tensor, Tensor], S_neighbors: list[tuple[Tensor, Tensor]] | None = None
+        self, S: tuple[Tensor, Tensor], S_neighbors: list[tuple[Tensor, Tensor]] | None = None,
+        F_S: Tensor | None = None,
     ) -> tuple[Tensor, int, object | None]:
         """Combine values in set order, sharing explicit neighbors only when needed."""
+        # The cached value belongs to the sum. Apply it once after combining marginals.
+        if F_S is not None and all(isinstance(F, SequentialSetFunction) for F in self.functions):
+            marginals, flops = self._eval_linear_comb(
+                lambda F: F._eval_neighbor_marginals(S, return_F_S=False)[:2]
+            )
+            return F_S + marginals.flatten(), flops, None
         if S_neighbors is None:
             S_neighbors = []
         return self._eval_linear_comb_with_auxiliary(
