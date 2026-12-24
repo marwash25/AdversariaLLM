@@ -139,10 +139,11 @@ def pgm_lovasz_set(
     L: float | Literal["L_bound", "normalize", "polyak"],
     tie_break: Literal["random"] | Tensor | None = None,
     gap_tol: float | None = None,
-    filter_prefixes: Callable[[object | None], list[int]] | None = None,
     enable_trimming: bool = True,
     step_offset: int = 0,
     local_search: bool = False,
+    F_opt_estimate: float | None = None,
+    filter_prefixes: Callable[[object | None], list[int]] | None = None,
     filter_neighbors: Callable[[object | None], list[int]] | None = None,
 ):
     """Apply projected subgradient method (PGM) to the problem min_{X in [0,1]^n x b} f_L(X)
@@ -160,15 +161,13 @@ def pgm_lovasz_set(
         If a float, it is used as the Lipschitz constant of f_L, with eta = D / (L sqrt(step_offset + t + 1)) and D = sqrt(n b).
         If 'L_bound', compute L with F_set.lovasz_L_bound().
         If 'normalize', normalize the subgradient (L = ||s||).
-        If 'polyak', use the Polyak step size eta = (f_L(X^t) - best dual value) / ||s||^2. Don't use if F_set is not submodular.
-        TODO: add option to provide estimate of f_L^* to use instead as heuristic when not submodular.
+        If 'polyak', use eta = (f_L(X^t) - target) / ||s||^2. The target defaults to the
+        best dual value so far, which may exceed the objective for non-submodular functions.
         tie_break: Determines how ties in the sorting used by Edmonds' greedy algorithm are broken.
         If "random", a new random permutation is drawn at each iteration. If a Tensor of shape (n, b),
         it is used as a fixed tie-breaking order at every iteration. If None, ties are broken by the original order.
         gap_tol: When F_set.is_submodular, stop when duality gap is less than gap_tol. 
         Use only if F_set is submodular, otherwise duality gap is not guaranteed to converge.
-        filter_prefixes: Optional callback taking the chain's auxiliary data and returning
-        eligible prefix indices for filtered rounding.
         enable_trimming: Trim the ground set before optimization when F_set.is_submodular
         is True. Defaults to True; ignored for functions not known to be submodular.
         step_offset: Number of previous updates to count in the step-size schedule.
@@ -176,9 +175,14 @@ def pgm_lovasz_set(
         local_search: After each PGM update, check if any neighbors of the rounded set
         lowers the objective by more than _tol, then compute the subgradient at an adjusted 
         point X_tilde^t where both sets are prefixes. 
+        F_opt_estimate: Fixed estimate of the minimum of f_L to use as the target
+        when L='polyak'. An estimate above the current objective gives a negative step.
+        Other step-size rules ignore this argument.
+        filter_prefixes: Optional callback taking the chain's auxiliary data and returning
+        eligible prefix indices for filtered rounding.
         filter_neighbors: Optional callback taking neighbor auxiliary data and returning
         eligible zero-based neighbor indices. When local_search=True, provide both
-        filter_prefixes and filter_neighbors or neither. 
+        filter_prefixes and filter_neighbors or neither.
         Filtering only affects the reported solutions.
 
     Returns:
@@ -244,13 +248,13 @@ def pgm_lovasz_set(
         elif L == "normalize":
             normalize = True
         elif L == "polyak":
-            if not F_set.is_submodular:
+            if F_opt_estimate is None and not F_set.is_submodular:
                 logging.warning(
                     "F_set is not known to be submodular. Polyak step sizes may be negative "
                     "because the dual value may exceed the current objective."
                 )
             polyak = True
-            max_dual_value = -inf
+            polyak_target = -inf if F_opt_estimate is None else F_opt_estimate
         else:
             raise ValueError("If L is a string, it must be 'L_bound' or 'normalize' or 'polyak'.")
     else:
@@ -368,8 +372,9 @@ def pgm_lovasz_set(
                     if gap_tol is not None:
                         break
                 if polyak:
-                    max_dual_value = max(max_dual_value, dual_value)
-                    eta = (continuous_obj_values[iter] - max_dual_value) / max(subgradient_norm, 1e-12)**2
+                    if F_opt_estimate is None:
+                        polyak_target = max(polyak_target, dual_value)
+                    eta = (cont_value - polyak_target) / max(subgradient_norm, 1e-12)**2
                 else:
                     eta = D / (max(subgradient_norm, 1e-12) * sqrt(step_number))
             else:
@@ -403,9 +408,9 @@ def dca_dsm(
     inner_gap_tol: float | None = 1e-5,
     tie_break: Literal["random"] | None = None,
     L: Literal["L_bound", "normalize", "polyak"] = "L_bound",
+    reset_step_size: bool = True,
     filter_fn: Callable[[Tensor], list[int]] | None = None,
     filter_zero: bool = False,
-    reset_step_size: bool = True,
 ):
     """
     Implement the difference of convex algorithm (DCA) variant from El Halabi et al. 2023 (Algorithm 2)
@@ -441,10 +446,10 @@ def dca_dsm(
         permutation drawn at each outer iteration. Otherwise ties are broken by the original order.
         L: Inner PGM step-size strategy: 'L_bound' uses F_set_upperbd.lovasz_L_bound(),
         'normalize' normalizes subgradients, and 'polyak' uses the Polyak step size.
-        filter_fn: Optional callback returning retained lattice-point indices.
-        filter_zero: Whether to exclude zero from filtered rounding and neighbor search.
         reset_step_size: Restart PGM's step-size schedule at each outer iteration.
         If False, count all PGM updates across all outer iterations.
+        filter_fn: Optional callback returning retained lattice-point indices.
+        filter_zero: Whether to exclude zero from filtered rounding and neighbor search.
 
     Returns:
         discrete_obj_values: List of T floats, discrete objective values F(x^t) for each outer step t, where x^t
@@ -516,8 +521,8 @@ def dca_dsm(
             _, inner_discrete_sols_filtered = \
                 pgm_lovasz_set(
                     F_set_upperbd, X, num_inner_steps, L, tie_break=tie_breaker,
-                    gap_tol=inner_gap_tol, filter_prefixes=filter_prefixes, enable_trimming=False,
-                    step_offset=step_offset,
+                    gap_tol=inner_gap_tol, enable_trimming=False, step_offset=step_offset,
+                    filter_prefixes=filter_prefixes,
                 )
             if not reset_step_size:
                 # PGM results includes the initial evaluation before the first update.

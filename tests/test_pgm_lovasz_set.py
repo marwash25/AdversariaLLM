@@ -63,6 +63,31 @@ def test_pgm_step_offset_keeps_dual_averaging_local(L):
     assert result[5] == [0., 0., 0.]
 
 
+@pytest.mark.parametrize("local_search", [False, True])
+@pytest.mark.parametrize("estimate, final_value", [(None, 0.), (-1., -0.55)])
+def test_pgm_polyak_target_and_dual_gap(local_search, estimate, final_value, caplog):
+    # F(a, b) = 2a - b + ab has minimum -1, but the first dual value is 0.
+    # From (0, 0.5) the next step along -(3, -1) gives (0.15, 0.45)
+    # with the dual target or (0, 0.55) after projection with the true optimum.
+    fn = QuadraticSetFn(torch.tensor([[4., 1.], [1., -2.]]), n=1, b=2)
+    result = pgm_lovasz_set(
+        fn, torch.tensor([[0.75, 0.5]]), num_steps=2, L="polyak",
+        local_search=local_search, F_opt_estimate=estimate,
+    )
+    assert result[4] == pytest.approx([1.5, -0.5, final_value])
+    assert result[5] == pytest.approx([0., -0.5, -1 / 3])
+    assert ("Polyak step sizes may be negative" in caplog.text) == (estimate is None)
+
+
+@pytest.mark.parametrize("L, final_value", [("polyak", 0.), ("normalize", -1.), ("L_bound", -1.), (2., -0.5)])
+def test_pgm_only_polyak_uses_zero_estimate(L, final_value):
+    fn = ModularSetFn(torch.tensor([[-1.]]))
+    result = pgm_lovasz_set(
+        fn, torch.zeros(1, 1), num_steps=1, L=L, enable_trimming=False, F_opt_estimate=0.,
+    )
+    assert result[4] == [0., final_value]
+
+
 @pytest.mark.parametrize("weights, rounded_value, changed, boundary", [
     ([2., 2., 2., -1.], 0., 3, 1.),       # Add to the empty set.
     ([1., -2., -2., -2.], -5., 0, 0.),    # Remove from the full set.
