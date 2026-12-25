@@ -104,7 +104,7 @@ def _local_search_point(
     order: tuple[Tensor, Tensor],
     S: tuple[Tensor, Tensor],
     S_neighbor: tuple[Tensor, Tensor],
-) -> tuple[Tensor, Tensor]:
+) -> tuple[Tensor, Tensor, int]:
     """Adjust the changed coordinate and keep both sets as prefixes of the greedy order."""
     m = S[0].numel()
     changed = torch.zeros_like(X, dtype=torch.bool)
@@ -112,10 +112,15 @@ def _local_search_point(
     changed[S_neighbor] ^= True # XOR
 
     X_tilde = X.clone()
+    old_pos = changed[order].nonzero().item()
     if S_neighbor[0].numel() > m: # elt added
         X_tilde[changed] = X[order][m - 1] if m else 1
+        new_pos = m
+        action = "added"
     else: # elt removed
         X_tilde[changed] = X[order][m] if m < X.numel() else 0
+        new_pos = m - 1
+        action = "removed"
 
     # Keep the original order except for the moved element. Place the moved element
     # between the last member of S and the first nonmember
@@ -123,7 +128,13 @@ def _local_search_point(
     tie_breaker_tilde = torch.empty_like(X, dtype=torch.float64)
     tie_breaker_tilde[order] = torch.arange(N, 0, -1, device=X.device, dtype=tie_breaker_tilde.dtype)
     tie_breaker_tilde[changed] = N - m + 0.5
-    return X_tilde, tie_breaker_tilde
+    shift = new_pos - old_pos
+    num_prefixes_changed = max(abs(shift) - 1, 0)
+    logging.info(
+        "Local search moved %s element in ordering from position %d to %d (shift %+d, out of %d).",
+        action, old_pos, new_pos, shift, N,
+    )
+    return X_tilde, tie_breaker_tilde, num_prefixes_changed
 
 
 # TODO: Both PGM and DCA essentially ignore filtering for the opt itself for now, except for storing filtered solutions at each iteration.
@@ -277,6 +288,8 @@ def pgm_lovasz_set(
     best_continuous_sol = None # needed when used as inner solver for DCA
     best_discrete_sol = None # needed when used as inner solver for DCA
     # best_continuous_obj = inf
+    n_ls_improvements = 0 # TODO: add a budget input based on total flops or of reg pgm steps and stop when we reach budget
+    n_ls_prefixes_changed = 0
 
     for iter in (pbar := trange(num_steps+1, file=sys.stdout)):
         if isinstance(tie_break, Tensor):
@@ -298,11 +311,15 @@ def pgm_lovasz_set(
             )
             flops_iter += flops_neighbors
             if best_neighbor[0] < round_unfiltered[0] - _tol:
+                n_ls_improvements += 1
                 logging.info(
                     "Local search found a better neighbor at PGM iteration %d. Objective decreased from %s to %s.",
                     iter, round_unfiltered[0], best_neighbor[0],
                 )
-                X_tilde, tie_breaker_tilde = _local_search_point(X, order, round_unfiltered[1], best_neighbor[1])
+                X_tilde, tie_breaker_tilde, num_prefixes_changed = _local_search_point(
+                    X, order, round_unfiltered[1], best_neighbor[1]
+                )
+                n_ls_prefixes_changed += num_prefixes_changed
                 # TODO: we can reuse some of the chain evaluations from X since only some changed
                 subgradient, order, Fvalues, flops_ls_subgrad, auxiliary_data = F_set.subgradient_lovasz_extension(
                     X_tilde, tie_breaker_tilde
@@ -321,6 +338,7 @@ def pgm_lovasz_set(
                     round_filtered = round_tilde_filtered
                 else:
                     round_filtered = min(round_tilde_filtered, round_filtered, best_neighbor_filtered, key=lambda result: result[0])
+        
         cont_value = F_set.lovasz_extension(X_tilde, subgradient, Fvalues)
         F_round, S_round, auxiliary_round = round_unfiltered
         F_round_filtered, S_round_filtered, auxiliary_round_filtered = round_filtered
@@ -382,6 +400,12 @@ def pgm_lovasz_set(
 
             X = X - eta * subgradient
             X = torch.clamp(X, min=0, max=1)
+
+    if local_search:
+        logging.info(
+            "Local search improved over the rounded solution in %d of %d PGM iterations (%d total prefixes changed with X_tilde).",
+            n_ls_improvements, iter, n_ls_prefixes_changed,
+        )
 
     continuous_obj_values = continuous_obj_values[:iter+1]
     discrete_obj_values = discrete_obj_values[:iter+1]
